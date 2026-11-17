@@ -136,7 +136,8 @@ outputs/        evaluation results (json, not versioned)
 Qualitative check (`scripts/qualitative.py`): out-of-fold top-5 pairs of the dense patch model for
 the most frequent query of each bucket, written to `outputs/figures/`. Queries chosen by that fixed
 rule, not by results. herbaceous -> pervious: 4/5 correct, and the patch scores land on the true
-change although the model is never trained to localize at pair level. impervious -> coniferous:
+change (expected, since this model is trained on patch labels, but it confirms the score comes
+from the right place). impervious -> coniferous:
 2/5, the wrong ones contain building -> coniferous or impervious -> deciduous. agricultural ->
 herbaceous (most common query): 1/5, fields in another season look like grassland. Over all
 queries, 71% of the wrong pairs in a top 10 share the query's before or after class (33% / 47%),
