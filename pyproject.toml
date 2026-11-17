@@ -1,0 +1,40 @@
+[project]
+name = "change-retrieval"
+version = "0.1.0"
+description = "Change retrieval in bitemporal aerial imagery from DINO patch embeddings"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scikit-learn>=1.5",
+    "tifffile>=2024.8.0",
+    "imagecodecs>=2024.6.0",
+    "matplotlib>=3.9",
+    "tqdm>=4.66",
+    "scipy>=1.13",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ipykernel>=6.29"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/change_retrieval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# The Windows/WSL driver (555.x) supports CUDA <= 12.5, so the default CUDA 13 wheels can't
+# use the GPU. CUDA 12.x wheels run on any 12.x driver (minor-version compatibility).
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
