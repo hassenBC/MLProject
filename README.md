@@ -61,7 +61,7 @@ src/change_retrieval/
   evaluation.py spatial groups and folds, per-fold metrics, chance AP, paired bootstrap
   baselines.py  sklearn baselines used by the older evaluate.py
   metrics.py    AP / mAP, P@k, R@k for [n_pairs, n_queries] score matrices
-scripts/        prepare_data, cache_features, run_cv (main), evaluate (legacy)
+scripts/        prepare_data, cache_features, cache_patches, run_cv (main), qualitative, evaluate (legacy)
 tests/          unit tests for metrics and data helpers
 notebooks/      exploration
 outputs/        evaluation results (json, not versioned)
@@ -132,6 +132,15 @@ outputs/        evaluation results (json, not versioned)
   "is b" on the same patch, which filters out the heads' scattered errors, not from the richer
   labels. On fold 0, pooling the two heads separately (untied) dropped to 0.215. Caveat: MIL chose
   the largest weight decay of its grid (1.0) in every fold.
+
+Qualitative check (`scripts/qualitative.py`): out-of-fold top-5 pairs of the dense patch model for
+the most frequent query of each bucket, written to `outputs/figures/`. Queries chosen by that fixed
+rule, not by results. herbaceous -> pervious: 4/5 correct, and the patch scores land on the true
+change although the model is never trained to localize at pair level. impervious -> coniferous:
+2/5, the wrong ones contain building -> coniferous or impervious -> deciduous. agricultural ->
+herbaceous (most common query): 1/5, fields in another season look like grassland. Over all
+queries, 71% of the wrong pairs in a top 10 share the query's before or after class (33% / 47%),
+against 26% for a random wrong pair: errors are mostly near misses between look-alike classes.
 
 Robustness checks (adversarial review): same ranking of methods with 30 km spatial groups,
 across fold seeds, and with labels re-derived from the masks at any pixel threshold; a ranker
