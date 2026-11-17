@@ -40,16 +40,14 @@ head's own mistakes, which is where most of the gain comes from.
 almost nothing to learn from, while the shared heads learn "was grass" from every change that
 starts at grass.
 
-<img src="figures/per_query.png" width="380" align="right" alt="Per-query AP, pair level vs patch level">
-
 **It's not a few lucky queries.** Each dot is one of the 117 queries. Dots above the diagonal
 improved with the patch model: 89 of 117.
+
+<p align="center"><img src="figures/per_query.png" width="400" alt="Per-query AP, pair level vs patch level"></p>
 
 **Wrong answers are mostly near misses.** When a wrong pair makes the top 10, it usually has the
 right "before" or "after" class: the model confused conifers with broadleaf trees, or fields with
 grassland. A random wrong pair has neither 74% of the time.
-
-<br clear="right">
 
 ![Near misses](figures/near_misses.png)
 
