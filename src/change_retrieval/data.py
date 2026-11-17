@@ -36,7 +36,7 @@ FSC_DIR = DATA / "fsc180" / "FSC180_retrieval"
 EMB_DIR = DATA / "cafedino"
 PROCESSED = DATA / "processed"
 
-# FLAIR-style land-cover nomenclature, as found in the PROMPT15 files.
+# FLAIR land-cover nomenclature: ids found in PROMPT15 plus 16/17, which appear only in LBL15.
 CLASSES: dict[int, str] = {
     1: "building",
     2: "pervious surface",
@@ -53,6 +53,8 @@ CLASSES: dict[int, str] = {
     13: "swimming_pool",
     14: "snow",
     15: "clear cut",
+    16: "mixed",  # in the masks only, never part of a listed transition
+    17: "ligneous",  # idem
     18: "greenhouse",
     19: "other",
 }

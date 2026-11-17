@@ -17,11 +17,25 @@ import numpy as np
 from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name
 from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, paired_bootstrap, query_buckets, spatial_folds, spatial_groups
 from change_retrieval.models import ChangeMagnitudeRanker, BackoffProbe, FactorizedFromTo, OracleFromTo, PerTransitionProbe, RandomRanker
+from change_retrieval.patches import PatchFromTo, PatchOracle, PatchStore
 
 WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
+PATCH_WD_GRID = [0.1, 1.0, 10.0, 100.0, 1000.0]
+PATCH_K_GRID = [4, 8, 16, 32]
+_STORE = None
 
 
-def build(name, queries, wd):
+def store():
+    global _STORE
+    if _STORE is None:
+        _STORE = PatchStore()
+    return _STORE
+
+
+def build(name, queries, p):
+    """p: selected hyper-parameters, {"wd": ...} (+ "k" for patch methods), or None."""
+    wd = None if p is None else p["wd"]
+    k = None if p is None else p.get("k")
     return {
         "random": lambda: RandomRanker(queries),
         "change_magnitude": lambda: ChangeMagnitudeRanker(queries),
@@ -37,25 +51,39 @@ def build(name, queries, wd):
         "oracle_from_to_ceiling": lambda: OracleFromTo(queries),
         # stronger per-transition baseline: own classifier per transition, backing off to from/to
         "backoff_probe": lambda: BackoffProbe(queries, wd),
+        # patch level: before/after/change heads on single patch embeddings, top-k pooled
+        "patch_from_to": lambda: PatchFromTo(queries, wd, top_k=k, store=store()),
+        "patch_from_to_context": lambda: PatchFromTo(queries, wd, top_k=k, context=True, store=store()),
+        # ceiling of patch-level scoring (true patch labels; uses test labels)
+        "patch_oracle_ceiling": lambda: PatchOracle(queries, store=store()),
     }[name]()
 
 
 TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint",
          "factorized_mean_presence", "from_only", "to_only", "backoff_probe"}
-BASELINE = "per_transition_probe"
+PATCH_TUNED = {"patch_from_to", "patch_from_to_context"}
+BASELINES = ["per_transition_probe", "factorized_from_to"]
 
 
-def select_wd(name, queries, feats, index, tr, groups, seed):
-    """Pick weight decay on an inner spatial split (1 of 4 inner folds) of the training indices."""
+def select_params(name, queries, feats, index, tr, groups, seed):
+    """Pick hyper-parameters on an inner spatial split (1 of 4 inner folds) of the training indices.
+
+    Pair methods: weight decay. Patch methods: weight decay and the top-k pooling size (k only
+    changes the pooling, so it is scanned without refitting).
+    """
     inner_tr, inner_va = spatial_folds(groups[tr], k=4, seed=seed + 100)[0]
     inner_tr, inner_va = tr[inner_tr], tr[inner_va]
     Y = index.relevance(queries, inner_va)
     best = None
-    for wd in WD_GRID:
-        S = build(name, queries, wd).fit(feats, inner_tr, index).score(feats, inner_va)
-        m = np.nanmean(fold_metrics(S, Y)["AP"])
-        if best is None or m > best[1]:
-            best = (wd, m)
+    grid = PATCH_WD_GRID if name in PATCH_TUNED else WD_GRID
+    for wd in grid:
+        m = build(name, queries, {"wd": wd, "k": PATCH_K_GRID[0]}).fit(feats, inner_tr, index)
+        for k in (PATCH_K_GRID if name in PATCH_TUNED else [None]):
+            if k is not None:
+                m.k = k
+            ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
+            if best is None or ap > best[1]:
+                best = ({"wd": wd, "k": k} if k is not None else {"wd": wd}, ap)
     return best[0]
 
 
@@ -89,12 +117,12 @@ def main():
     for name in args.methods:
         res, chosen_wd[name] = CVResult(name), []
         for f, (tr, te) in enumerate(folds):
-            wd = select_wd(name, queries, feats, index, tr, groups, args.seed + f) if name in TUNED else None
-            chosen_wd[name].append(wd)
-            S = build(name, queries, wd).fit(feats, tr, index).score(feats, te)
+            p = select_params(name, queries, feats, index, tr, groups, args.seed + f) if name in TUNED | PATCH_TUNED else None
+            chosen_wd[name].append(p)
+            S = build(name, queries, p).fit(feats, tr, index).score(feats, te)
             res.per_fold.append(fold_metrics(S, Y[te]))
         results[name] = res
-        print(f"  done {name}  wd per fold: {chosen_wd[name]}", flush=True)
+        print(f"  done {name}  params per fold: {chosen_wd[name]}", flush=True)
 
     cols = ["all", "common", "medium", "rare"]
     print(f"\nmAP (mean ± std over {args.folds} spatial folds)")
@@ -106,19 +134,19 @@ def main():
     any_res = next(iter(summaries.values()))
     print(f"{'(chance: E[AP] of random)':<28}" + "".join(f"{any_res[c]['chance_AP'][0]:>16.3f}" for c in cols))
 
-    # paired per-query comparison against the per-transition probe (bootstrap over queries)
+    # paired per-query comparisons against each baseline (bootstrap over queries)
     per_query = {n: np.nanmean(np.stack([f["AP"] for f in r.per_fold]), 0) for n, r in results.items()}
     bootstrap = {}
-    if BASELINE in per_query:
-        print(f"\nper-query AP difference vs {BASELINE} (mean, 95% bootstrap CI over queries, win rate)")
+    for base in [b for b in BASELINES if b in per_query]:
+        bootstrap[base] = {}
+        print(f"\nper-query AP difference vs {base} (mean, 95% bootstrap CI over queries, win rate)")
         for name, ap_q in per_query.items():
-            if name == BASELINE:
+            if name == base:
                 continue
-            bootstrap[name] = {}
-            for b, m in {"all": np.ones(len(queries), bool), **buckets}.items():
-                bootstrap[name][b] = paired_bootstrap(ap_q[m], per_query[BASELINE][m])
-            d, lo, hi, win = bootstrap[name]["all"]
-            r = bootstrap[name]["rare"]
+            bootstrap[base][name] = {b: paired_bootstrap(ap_q[m], per_query[base][m])
+                                     for b, m in {"all": np.ones(len(queries), bool), **buckets}.items()}
+            d, lo, hi, win = bootstrap[base][name]["all"]
+            r = bootstrap[base][name]["rare"]
             print(f"{name:<28} all {d:+.3f} [{lo:+.3f}, {hi:+.3f}] wins {win:.0%}   rare {r[0]:+.3f} [{r[1]:+.3f}, {r[2]:+.3f}]")
 
     n_pos = np.stack([(Y[te].sum(0)) for _, te in folds])
@@ -134,10 +162,10 @@ def main():
     out.write_text(json.dumps({
         "args": vars(args),
         "queries": [[*q, transition_name(q), int(n)] for q, n in zip(queries, Y.sum(0))],
-        "chosen_weight_decay": chosen_wd,
+        "chosen_params": chosen_wd,
         "summary": summaries,
         "per_query_AP_mean_over_folds": {n: v.tolist() for n, v in per_query.items()},
-        "paired_bootstrap_vs_probe": bootstrap,
+        "paired_bootstrap": bootstrap,
     }, indent=1, default=float))
     print(f"\nsaved {out.relative_to(ROOT)}")
 
