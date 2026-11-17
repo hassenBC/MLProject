@@ -247,3 +247,90 @@ class PatchOracle(PatchFromTo):
             hit = (self.store.before[i][:, None] == a) & (self.store.after[i][:, None] == b) & self.store.changed[i][:, None]
             out.append(hit.sum(0).astype(float))  # number of patches showing the transition
         return np.stack(out)
+
+
+class PatchMIL:
+    """Patch-level tied scoring trained with PAIR labels only (multiple-instance learning).
+
+    Same scoring rule as PatchFromTo: patch score s_p(a -> b) = log P_before(a) + log P_after(b),
+    pair score = mean of the top-k patch scores. But the heads never see patch labels: the pooled
+    pair score (affinely mapped per query, z = scale_q * pool + bias_q) is trained with BCE
+    against "the pair contains a -> b", for every query transition. Gradients flow only through
+    the top-k patches of each pair, so the heads learn which patches carry the transition.
+
+    Comparing with PatchFromTo (same rule, dense patch targets from LBL15) separates the effect
+    of patch-level scoring from the effect of denser supervision. Inputs and supervision then
+    match the pair-level models: embeddings + PROMPT15 transition lists.
+    """
+
+    def __init__(self, queries: list[Transition], weight_decay: float = 0.1, top_k: int = 16, epochs: int = 40,
+                 batch_pairs: int = 32, lr: float = 3e-3, max_pos_weight: float = 50.0,
+                 store: PatchStore | None = None, seed: int = 0):
+        self.queries, self.wd, self.k, self.epochs = queries, weight_decay, top_k, epochs
+        self.bp, self.lr, self.max_pw, self.seed = batch_pairs, lr, max_pos_weight, seed
+        self.store = store or PatchStore()
+        self.a = torch.tensor([COL[q[0]] for q in queries], device=DEVICE)
+        self.b = torch.tensor([COL[q[1]] for q in queries], device=DEVICE)
+
+    def _pool(self, e: torch.Tensor, k: int) -> torch.Tensor:
+        """e: [B, 2, 1024, D] fp16 -> pooled tied scores [B, n_queries]."""
+        x0 = (e[:, 0].float() - self.mu) / self.sd
+        x1 = (e[:, 1].float() - self.mu1) / self.sd1
+        lb = F.log_softmax(x0 @ self.Wb + self.bb, -1)  # [B, P, C]
+        la = F.log_softmax(x1 @ self.Wa + self.ba, -1)
+        s = lb[:, :, self.a] + la[:, :, self.b]  # [B, P, Q]
+        return s.topk(k, dim=1).values.mean(1)
+
+    def fit(self, feats, idx, index: PairIndex):
+        assert self.store.ids == index.ids, "patch cache is stale: rerun scripts/cache_patches.py"
+        torch.manual_seed(self.seed)
+        rng = np.random.default_rng(self.seed)
+        idx = np.asarray(idx)
+        Y = torch.as_tensor(index.relevance(self.queries, idx), dtype=torch.float32, device=DEVICE)
+        # standardization from a sample of training patches (train pairs only)
+        sub = rng.choice(idx, size=min(64, len(idx)), replace=False)
+        smp = np.concatenate([np.asarray(self.store.emb[i]) for i in np.sort(sub)], axis=1).astype(np.float32)
+        self.mu, self.sd = (torch.as_tensor(smp[0].mean(0), device=DEVICE), torch.as_tensor(smp[0].std(0) + 1e-6, device=DEVICE))
+        self.mu1, self.sd1 = (torch.as_tensor(smp[1].mean(0), device=DEVICE), torch.as_tensor(smp[1].std(0) + 1e-6, device=DEVICE))
+        d = smp.shape[2]
+        self.Wb = torch.zeros(d, N_CLASSES, device=DEVICE, requires_grad=True)
+        self.Wa = torch.zeros(d, N_CLASSES, device=DEVICE, requires_grad=True)
+        self.bb = torch.zeros(N_CLASSES, device=DEVICE, requires_grad=True)
+        self.ba = torch.zeros(N_CLASSES, device=DEVICE, requires_grad=True)
+        self.scale = torch.ones(len(self.queries), device=DEVICE, requires_grad=True)
+        prior = (Y.mean(0) * len(Y) + 0.5) / (len(Y) + 1)
+        self.bias = torch.log(prior / (1 - prior)).clone().requires_grad_(True)
+        pos = Y.sum(0)
+        pw = ((len(Y) - pos) / pos.clamp(min=1)).clamp(max=self.max_pw)
+        params = [self.Wb, self.Wa, self.bb, self.ba, self.scale, self.bias]
+        opt = torch.optim.Adam(params, lr=self.lr)
+        n_steps = self.epochs * int(np.ceil(len(idx) / self.bp))
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps)  # decay to 0: no end-of-run oscillation
+        # pooled score at init is ~ -2 log C for every pair; centre it so scale/bias start sensibly
+        self.offset = 2 * np.log(N_CLASSES)
+        self.losses = []
+        for ep in range(self.epochs):
+            perm = rng.permutation(len(idx))
+            tot = 0.0
+            for s in range(0, len(idx), self.bp):
+                bi = np.sort(perm[s:s + self.bp])
+                e = torch.as_tensor(np.stack([np.asarray(self.store.emb[i]) for i in idx[bi]]), device=DEVICE)
+                z = self.scale * (self._pool(e, self.k) + self.offset) + self.bias
+                loss = F.binary_cross_entropy_with_logits(z, Y[bi], pos_weight=pw)
+                loss = loss + self.wd * ((self.Wb**2).sum(0).mean() + (self.Wa**2).sum(0).mean())
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                sched.step()
+                tot += loss.item() * len(bi)
+            self.losses.append(tot / len(idx))
+        return self
+
+    @torch.no_grad()
+    def score(self, feats, idx):
+        out = []
+        idx = np.asarray(idx)
+        for s in range(0, len(idx), self.bp):
+            e = torch.as_tensor(np.stack([np.asarray(self.store.emb[i]) for i in idx[s:s + self.bp]]), device=DEVICE)
+            out.append(self._pool(e, self.k).cpu().numpy())  # ranking only needs the pooled score
+        return np.concatenate(out)

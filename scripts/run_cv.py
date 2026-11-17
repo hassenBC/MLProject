@@ -17,11 +17,12 @@ import numpy as np
 from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name
 from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, paired_bootstrap, query_buckets, spatial_folds, spatial_groups
 from change_retrieval.models import ChangeMagnitudeRanker, BackoffProbe, FactorizedFromTo, FactorizedNoCrossTalk, OracleFromTo, PerTransitionProbe, RandomRanker
-from change_retrieval.patches import PatchFromTo, PatchOracle, PatchStore
+from change_retrieval.patches import PatchFromTo, PatchMIL, PatchOracle, PatchStore
 
 WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
 PATCH_WD_GRID = [0.1, 1.0, 10.0, 100.0, 1000.0]
 PATCH_K_GRID = [4, 8, 16, 32]
+MIL_WD_GRID = [0.01, 0.1, 1.0]  # top-k is part of MIL training (k = 16), so only weight decay is tuned
 _STORE = None
 
 
@@ -57,6 +58,8 @@ def build(name, queries, p):
         # patch ablations: with the change head; untied pooling (no same-patch condition)
         "patch_with_change_head": lambda: PatchFromTo(queries, wd, top_k=k, use_change=True, store=store()),
         "patch_untied": lambda: PatchFromTo(queries, wd, top_k=k, tied=False, store=store()),
+        # same patch scoring, trained with pair labels only (multiple-instance learning)
+        "patch_mil": lambda: PatchMIL(queries, wd, store=store()),
         # analysis: pair-level factorized with all label-level cross-talk negatives removed (test labels)
         "factorized_no_crosstalk": lambda: FactorizedNoCrossTalk(queries, wd, "split"),
         # ceiling of patch-level scoring (true patch labels; uses test labels)
@@ -80,10 +83,11 @@ def select_params(name, queries, feats, index, tr, groups, seed):
     inner_tr, inner_va = tr[inner_tr], tr[inner_va]
     Y = index.relevance(queries, inner_va)
     best = None
-    grid = PATCH_WD_GRID if name in PATCH_TUNED else WD_GRID
+    grid = MIL_WD_GRID if name == "patch_mil" else PATCH_WD_GRID if name in PATCH_TUNED else WD_GRID
+    k_grid = PATCH_K_GRID if name in PATCH_TUNED else [None]
     for wd in grid:
         m = build(name, queries, {"wd": wd, "k": PATCH_K_GRID[0]}).fit(feats, inner_tr, index)
-        for k in (PATCH_K_GRID if name in PATCH_TUNED else [None]):
+        for k in k_grid:
             if k is not None:
                 m.k = k
             ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
@@ -122,7 +126,7 @@ def main():
     for name in args.methods:
         res, chosen_wd[name] = CVResult(name), []
         for f, (tr, te) in enumerate(folds):
-            p = select_params(name, queries, feats, index, tr, groups, args.seed + f) if name in TUNED | PATCH_TUNED else None
+            p = select_params(name, queries, feats, index, tr, groups, args.seed + f) if name in TUNED | PATCH_TUNED | {"patch_mil"} else None
             chosen_wd[name].append(p)
             S = build(name, queries, p).fit(feats, tr, index).score(feats, te)
             res.per_fold.append(fold_metrics(S, Y[te]))
