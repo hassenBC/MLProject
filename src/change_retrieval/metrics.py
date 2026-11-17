@@ -7,15 +7,13 @@ import numpy as np
 
 def average_precision(scores: np.ndarray, relevant: np.ndarray) -> float:
     """AP of the ranking induced by `scores` (higher = more relevant). NaN if no relevant items."""
+    """Tied scores are treated as one threshold (sklearn convention), so row order cannot matter."""
+    from sklearn.metrics import average_precision_score
+
     relevant = np.asarray(relevant, dtype=bool)
-    n_rel = relevant.sum()
-    if n_rel == 0:
+    if relevant.sum() == 0:
         return float("nan")
-    order = np.argsort(-np.asarray(scores), kind="stable")
-    rel_sorted = relevant[order]
-    hits = np.cumsum(rel_sorted)
-    precision_at_hit = hits[rel_sorted] / (np.flatnonzero(rel_sorted) + 1)
-    return float(precision_at_hit.sum() / n_rel)
+    return float(average_precision_score(relevant, np.asarray(scores, dtype=np.float64)))
 
 
 def precision_recall_at_k(scores: np.ndarray, relevant: np.ndarray, k: int) -> tuple[float, float]:

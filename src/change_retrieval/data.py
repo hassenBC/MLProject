@@ -6,16 +6,20 @@ Raw layout (after `scripts/prepare_data.py` extracts the zips):
         IMG15/IMG_<id>.tif     2015 image, 512x512x3 uint8
         IMG/IMG_<id>.tif       recent image, 512x512x5 uint8 (RGB, NIR, elevation)
         LBL15/LBL_<id>.tif     512x512x3 uint8: ch0 change mask (0/255),
-                               ch1 class of date A, ch2 class of date B
+                               ch1 class in the RECENT image, ch2 class in the 2015 image
         PROMPT15/<id>.jsonl    one {"cat1_id","cat2_id",...} line per transition
     data/cafedino/
         IMG15_CAFEDINO/IMG_<id>_CAFEDINO.pt   float32 [1, 1024, 32, 32]
         IMG_CAFEDINO/IMG_<id>_CAFEDINO.pt     float32 [1, 1024, 32, 32]
 
-A transition (cat1, cat2) in PROMPT15 always matches changed pixels where
-ch1 == cat1 and ch2 == cat2 (verified on 572 transitions). Whether ch1 is the
-2015 date or the recent one is still TO CONFIRM with the supervisor; the code
-treats cat1 as "before" and cat2 as "after".
+A PROMPT15 line (cat1, cat2) always matches changed pixels where ch1 == cat1 and
+ch2 == cat2 (572/572 checked). ch1/cat1 describe the RECENT image and ch2/cat2 the
+2015 image: on changed pixels labelled ch1=vegetation, ch2=building/impervious, the
+recent image is greener in 99% of pairs, and the reverse holds for the opposite case
+(70 and 74 pairs). Embeddings agree (cat1 classes are predicted from IMG embeddings).
+
+Everywhere in this code a transition is therefore stored in temporal order
+(before, after) = (2015 class, recent class) = (cat2, cat1).
 """
 
 from __future__ import annotations
@@ -61,25 +65,25 @@ def transition_name(t: Transition) -> str:
 
 
 def parse_transitions(jsonl_text: str) -> list[Transition]:
-    """Parse a PROMPT15 .jsonl file into a sorted list of (cat1_id, cat2_id)."""
+    """Parse a PROMPT15 .jsonl file into sorted (before, after) = (cat2_id, cat1_id) transitions."""
     out = set()
     for line in jsonl_text.splitlines():
         if line.strip():
             r = json.loads(line)
-            out.add((int(r["cat1_id"]), int(r["cat2_id"])))
+            out.add((int(r["cat2_id"]), int(r["cat1_id"])))
     return sorted(out)
 
 
 def transitions_from_mask(lbl: np.ndarray, min_pixels: int = 1) -> list[Transition]:
-    """Derive transitions from an LBL15 mask (H, W, 3).
+    """Derive (before, after) = (ch2, ch1) transitions from an LBL15 mask (H, W, 3).
 
-    Keeps (ch1, ch2) pairs covering at least `min_pixels` changed pixels.
+    Keeps pairs covering at least `min_pixels` changed pixels.
     Listed PROMPT15 transitions cover >= 524 px, so the original labels
     likely used a minimum-area threshold around that value.
     """
     changed = lbl[..., 0] > 0
-    a = lbl[..., 1][changed].astype(np.int64)
-    b = lbl[..., 2][changed].astype(np.int64)
+    a = lbl[..., 2][changed].astype(np.int64)  # 2015 (before)
+    b = lbl[..., 1][changed].astype(np.int64)  # recent (after)
     keys, counts = np.unique(a * 256 + b, return_counts=True)
     return sorted((int(k // 256), int(k % 256)) for k, c in zip(keys, counts) if c >= min_pixels and k // 256 != k % 256)
 

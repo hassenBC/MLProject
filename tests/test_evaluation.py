@@ -40,3 +40,20 @@ def test_factorized_targets_and_unseen_query():
     feats["change_stats"] = rng.normal(size=(3, 3)).astype("float32")
     S = m.fit(feats, np.arange(3), index).score(feats, np.arange(3))
     assert S.shape == (3, 2) and np.isfinite(S).all()  # (7, 3) never seen as a transition, still scored
+
+
+def test_linear_multilabel_matches_sklearn_optimum():
+    from sklearn.linear_model import LogisticRegression
+
+    from change_retrieval.models import LinearMultiLabel
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(200, 10))
+    y = (X[:, 0] + 0.5 * rng.normal(size=200) > 1).astype(bool)
+    wd = 0.05
+    m = LinearMultiLabel(weight_decay=wd).fit(X, y[:, None])
+    Xs = (X - X.mean(0)) / X.std(0, ddof=1)
+    pw = (~y).sum() / y.sum()
+    ref = LogisticRegression(C=1 / (2 * wd * len(X)), class_weight={0: 1, 1: pw}, tol=1e-10, max_iter=10_000).fit(Xs, y)
+    w = m.W.detach().cpu().numpy()[:, 0]
+    assert np.corrcoef(w, ref.coef_[0])[0, 1] > 0.9999

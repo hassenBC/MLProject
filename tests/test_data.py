@@ -12,17 +12,18 @@ def test_parse_transitions_dedups_and_skips_blank_lines():
         '{"cat1_id": 2, "cat2_id": 7, "cat1_name": "pervious surface", "cat2_name": "deciduous"}\n'
         '{"cat1_id": 10, "cat2_id": 3, "cat1_name": "herbaceous vegetation", "cat2_name": "impervious surface"}\n'
     )
-    assert parse_transitions(text) == [(2, 7), (10, 3)]
+    # stored in temporal order (before, after) = (cat2, cat1)
+    assert parse_transitions(text) == [(3, 10), (7, 2)]
     assert parse_transitions("") == []
 
 
 def _mask():
     lbl = np.zeros((64, 64, 3), dtype=np.uint8)
-    lbl[..., 1] = lbl[..., 2] = 10  # unchanged herbaceous everywhere
+    lbl[..., 1] = lbl[..., 2] = 10  # herbaceous at both dates (ch1 = recent, ch2 = 2015)
     lbl[:32, :, 0] = 255  # top half changed...
-    lbl[:32, :, 2] = 1  # ...to building (1024 px)
+    lbl[:32, :, 1] = 1  # ...and is building now (1024 px)
     lbl[40:42, :2, 0] = 255  # tiny change of 4 px to water
-    lbl[40:42, :2, 2] = 5
+    lbl[40:42, :2, 1] = 5
     return lbl
 
 

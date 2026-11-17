@@ -18,7 +18,7 @@ from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name
 from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, query_buckets, spatial_folds, spatial_groups
 from change_retrieval.models import ChangeMagnitudeRanker, FactorizedFromTo, PerTransitionProbe, RandomRanker
 
-WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0]
+WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
 
 
 def build(name, queries, wd):

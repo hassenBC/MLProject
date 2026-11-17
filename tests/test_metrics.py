@@ -27,3 +27,8 @@ def test_report_shapes_and_perfect_scores():
     rel = np.array([[1, 0], [0, 1], [0, 0]], dtype=bool)
     rep = retrieval_report(rel.astype(float), rel, ks=(1,))
     assert rep["mAP"] == 1.0 and rep["P@1"] == 1.0 and len(rep["per_query_AP"]) == 2
+
+
+def test_ap_ties_do_not_depend_on_row_order():
+    s = np.zeros(5)
+    assert average_precision(s, np.array([1, 0, 0, 0, 0])) == average_precision(s, np.array([0, 0, 0, 0, 1])) == 0.2

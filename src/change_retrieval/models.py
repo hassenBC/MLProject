@@ -22,8 +22,8 @@ class LinearMultiLabel:
     a shared weight decay. Positives are re-weighted (neg/pos, capped) for class imbalance.
     """
 
-    def __init__(self, weight_decay: float = 1e-2, steps: int = 300, lr: float = 1e-2, max_pos_weight: float = 50.0, seed: int = 0):
-        self.wd, self.steps, self.lr, self.max_pw, self.seed = weight_decay, steps, lr, max_pos_weight, seed
+    def __init__(self, weight_decay: float = 1e-2, max_iter: int = 500, tol: float = 1e-7, max_pos_weight: float = 50.0, seed: int = 0):
+        self.wd, self.max_iter, self.tol, self.max_pw, self.seed = weight_decay, max_iter, tol, max_pos_weight, seed
 
     def fit(self, X: np.ndarray, Y: np.ndarray) -> "LinearMultiLabel":
         torch.manual_seed(self.seed)
@@ -37,12 +37,18 @@ class LinearMultiLabel:
         # bias initialised at the log-odds of the (smoothed) prior
         prior = (pos + 0.5) / (len(Y) + 1)
         self.b = torch.log(prior / (1 - prior)).clone().requires_grad_(True)
-        opt = torch.optim.Adam([self.W, self.b], lr=self.lr)
-        for _ in range(self.steps):
+        # Full-batch L-BFGS: the objective is convex, so this converges to the unique optimum
+        # (Adam at a fixed lr oscillated around it for large weight decay).
+        opt = torch.optim.LBFGS([self.W, self.b], lr=1, max_iter=self.max_iter, tolerance_grad=self.tol,
+                                tolerance_change=self.tol * 1e-2, history_size=20, line_search_fn="strong_wolfe")
+
+        def closure():
             opt.zero_grad()
             loss = F.binary_cross_entropy_with_logits(X @ self.W + self.b, Y, pos_weight=pw) + self.wd * (self.W**2).sum(0).mean()
             loss.backward()
-            opt.step()
+            return loss
+
+        self.final_loss = float(opt.step(closure))
         return self
 
     @torch.no_grad()
