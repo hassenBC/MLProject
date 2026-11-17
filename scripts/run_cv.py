@@ -16,7 +16,7 @@ import numpy as np
 
 from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name
 from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, paired_bootstrap, query_buckets, spatial_folds, spatial_groups
-from change_retrieval.models import ChangeMagnitudeRanker, BackoffProbe, FactorizedFromTo, OracleFromTo, PerTransitionProbe, RandomRanker
+from change_retrieval.models import ChangeMagnitudeRanker, BackoffProbe, FactorizedFromTo, FactorizedNoCrossTalk, OracleFromTo, PerTransitionProbe, RandomRanker
 from change_retrieval.patches import PatchFromTo, PatchOracle, PatchStore
 
 WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
@@ -54,14 +54,19 @@ def build(name, queries, p):
         # patch level: before/after/change heads on single patch embeddings, top-k pooled
         "patch_from_to": lambda: PatchFromTo(queries, wd, top_k=k, store=store()),
         "patch_from_to_context": lambda: PatchFromTo(queries, wd, top_k=k, context=True, store=store()),
+        # patch ablations: with the change head; untied pooling (no same-patch condition)
+        "patch_with_change_head": lambda: PatchFromTo(queries, wd, top_k=k, use_change=True, store=store()),
+        "patch_untied": lambda: PatchFromTo(queries, wd, top_k=k, tied=False, store=store()),
+        # analysis: pair-level factorized with all label-level cross-talk negatives removed (test labels)
+        "factorized_no_crosstalk": lambda: FactorizedNoCrossTalk(queries, wd, "split"),
         # ceiling of patch-level scoring (true patch labels; uses test labels)
         "patch_oracle_ceiling": lambda: PatchOracle(queries, store=store()),
     }[name]()
 
 
 TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint",
-         "factorized_mean_presence", "from_only", "to_only", "backoff_probe"}
-PATCH_TUNED = {"patch_from_to", "patch_from_to_context"}
+         "factorized_mean_presence", "from_only", "to_only", "backoff_probe", "factorized_no_crosstalk"}
+PATCH_TUNED = {"patch_from_to", "patch_from_to_context", "patch_with_change_head", "patch_untied"}
 BASELINES = ["per_transition_probe", "factorized_from_to"]
 
 

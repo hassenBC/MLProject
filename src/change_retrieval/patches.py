@@ -9,10 +9,15 @@ patch embeddings:
     after head   recent embedding          -> recent class        (softmax)
     change head  [2015, recent] embeddings -> patch changed?      (logistic)
 
-Patch score for query a -> b:  log P_before(a) + log P_after(b) + log P_change.
-Pair score: mean of the top-k patch scores. Both halves of the query now refer to the same
-patch, which removes the pair-level cross-talk of FactorizedFromTo (a -> c and d -> b
-elsewhere in the pair no longer look like a -> b).
+Patch score for query a -> b:  log P_before(a) + log P_after(b) (optionally + log P_change).
+Pair score: mean of the top-k patch scores. Both halves of the query refer to the same patch.
+
+Why it helps (adversarial review, fold 0): mostly NOT by removing label-level cross-talk
+(a -> c plus d -> b in one pair): removing all such negatives from the pair-level factorized
+ranking only lifts it 0.317 -> 0.335. The same-patch conjunction mainly suppresses each head's
+own false positives (untied pooling of the same heads: 0.215). It also uses far denser
+supervision than the pair-level models (per-patch targets from LBL15, from which PROMPT15 is
+itself derived), so patch vs pair is also dense vs weak supervision.
 
 No image is decoded: everything is a linear classifier on the given embeddings, and the
 dense labels are only used as training targets.
@@ -173,9 +178,14 @@ class PatchFromTo:
     """
 
     def __init__(self, queries: list[Transition], weight_decay: float = 1e-3, top_k: int = 8,
-                 n_changed: int = 192, n_other: int = 64, use_change: bool = True, context: bool = False,
-                 store: PatchStore | None = None, seed: int = 0):
-        self.queries, self.wd, self.k, self.context = queries, weight_decay, top_k, context
+                 n_changed: int = 192, n_other: int = 64, use_change: bool = False, context: bool = False,
+                 tied: bool = True, store: PatchStore | None = None, seed: int = 0):
+        """use_change: add log P(patch changed) to the patch score. Off by default: it did not
+        help (fold 0: 0.426 without vs 0.429 with), and half of the "changed" patches keep
+        the same class, so its target is not the query's notion of change.
+        tied=False (ablation): pool "was a" and "is b" over patches separately, then add, i.e.
+        drop the same-patch condition."""
+        self.queries, self.wd, self.k, self.context, self.tied = queries, weight_decay, top_k, context, tied
         self.n_changed, self.n_other, self.use_change, self.seed = n_changed, n_other, use_change, seed
         self.store = store or PatchStore()
         self.a = torch.tensor([COL[q[0]] for q in queries], device=DEVICE)
@@ -204,9 +214,23 @@ class PatchFromTo:
     def score(self, feats, idx):
         out = []
         for i in idx:
-            s = self.patch_scores(int(i))
-            out.append(s.topk(self.k, dim=0).values.mean(0).cpu().numpy())
+            if self.tied:
+                s = self.patch_scores(int(i))
+                out.append(s.topk(self.k, dim=0).values.mean(0).cpu().numpy())
+            else:
+                lb, la = self.untied_scores(int(i))
+                out.append((lb.topk(self.k, 0).values.mean(0) + la.topk(self.k, 0).values.mean(0)).cpu().numpy())
         return np.stack(out)
+
+    @torch.no_grad()
+    def untied_scores(self, i: int):
+        e = torch.as_tensor(self.store.pair(i, self.context), device=DEVICE)
+        lb = self.before.log_proba(e[0])[:, self.a]
+        la = self.after.log_proba(e[1])[:, self.b]
+        if self.use_change:
+            lc = self.change.log_proba(torch.cat([e[0, :, :1024], e[1, :, :1024]], 1))[:, None]
+            lb, la = lb + lc, la + lc
+        return lb, la
 
 
 class PatchOracle(PatchFromTo):

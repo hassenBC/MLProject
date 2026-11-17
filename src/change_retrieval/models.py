@@ -228,3 +228,25 @@ class OracleFromTo(FactorizedFromTo):
         a = [self.col[q[0]] for q in self.queries]
         b = [self.col[q[1]] for q in self.queries]
         return Yf[:, a].astype(float) + Yt[:, b].astype(float)
+
+
+class FactorizedNoCrossTalk(FactorizedFromTo):
+    """Analysis only: FactorizedFromTo with every label-level cross-talk negative removed.
+
+    A cross-talk negative for a -> b is a pair with some a -> * and some * -> b but not a -> b.
+    Such pairs are pushed to the bottom of the ranking (uses test labels). The gap to
+    FactorizedFromTo is the most that fixing label-level cross-talk could gain.
+    """
+
+    def fit(self, feats, idx, index: PairIndex):
+        self.index = index
+        return super().fit(feats, idx, index)
+
+    def score(self, feats, idx):
+        S = super().score(feats, idx)
+        Yf, Yt = self._targets(self.index, idx)
+        a = [self.col[q[0]] for q in self.queries]
+        b = [self.col[q[1]] for q in self.queries]
+        pos = self.index.relevance(self.queries, idx)
+        xt = Yf[:, a] & Yt[:, b] & ~pos
+        return np.where(xt, S.min() - 1e3, S)
