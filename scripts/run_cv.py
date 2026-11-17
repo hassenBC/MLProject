@@ -15,8 +15,8 @@ from datetime import datetime
 import numpy as np
 
 from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name
-from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, query_buckets, spatial_folds, spatial_groups
-from change_retrieval.models import ChangeMagnitudeRanker, FactorizedFromTo, PerTransitionProbe, RandomRanker
+from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, paired_bootstrap, query_buckets, spatial_folds, spatial_groups
+from change_retrieval.models import ChangeMagnitudeRanker, BackoffProbe, FactorizedFromTo, OracleFromTo, PerTransitionProbe, RandomRanker
 
 WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
 
@@ -29,10 +29,20 @@ def build(name, queries, wd):
         "per_transition_probe_mean": lambda: PerTransitionProbe(queries, wd, "mean"),
         "factorized_from_to": lambda: FactorizedFromTo(queries, wd, "split"),
         "factorized_from_to_joint": lambda: FactorizedFromTo(queries, wd, "joint"),
+        # ablations: presence only (global means, no change localisation), one-sided heads
+        "factorized_mean_presence": lambda: FactorizedFromTo(queries, wd, "mean"),
+        "from_only": lambda: FactorizedFromTo(queries, wd, "split", mode="from_only"),
+        "to_only": lambda: FactorizedFromTo(queries, wd, "split", mode="to_only"),
+        # ceiling of the factorized scoring rule (ground-truth heads; uses test labels)
+        "oracle_from_to_ceiling": lambda: OracleFromTo(queries),
+        # stronger per-transition baseline: own classifier per transition, backing off to from/to
+        "backoff_probe": lambda: BackoffProbe(queries, wd),
     }[name]()
 
 
-TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint"}
+TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint",
+         "factorized_mean_presence", "from_only", "to_only", "backoff_probe"}
+BASELINE = "per_transition_probe"
 
 
 def select_wd(name, queries, feats, index, tr, groups, seed):
@@ -55,7 +65,10 @@ def main():
     ap.add_argument("--link-m", type=float, default=5000.0)
     ap.add_argument("--min-total", type=int, default=3, help="min positives in the dataset for a transition to be a query")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--methods", nargs="+", default=["random", "change_magnitude", "per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint"])
+    ap.add_argument("--methods", nargs="+", default=[
+        "random", "change_magnitude", "per_transition_probe", "per_transition_probe_mean",
+        "factorized_from_to", "factorized_from_to_joint", "factorized_mean_presence", "from_only", "to_only",
+        "backoff_probe", "oracle_from_to_ceiling"])
     args = ap.parse_args()
 
     index = PairIndex.load()
@@ -81,7 +94,7 @@ def main():
             S = build(name, queries, wd).fit(feats, tr, index).score(feats, te)
             res.per_fold.append(fold_metrics(S, Y[te]))
         results[name] = res
-        print(f"  done {name}  wd per fold: {chosen_wd[name]}")
+        print(f"  done {name}  wd per fold: {chosen_wd[name]}", flush=True)
 
     cols = ["all", "common", "medium", "rare"]
     print(f"\nmAP (mean ± std over {args.folds} spatial folds)")
@@ -90,7 +103,28 @@ def main():
     for name, res in results.items():
         s = summaries[name] = res.summary(buckets)
         print(f"{name:<28}" + "".join(f"{s[c]['AP'][0]:>9.3f} ±{s[c]['AP'][1]:.3f}" for c in cols))
-    print(f"{'(prevalence)':<28}" + "".join(f"{summaries['random'][c]['prevalence'][0]:>16.3f}" for c in cols) if "random" in summaries else "")
+    any_res = next(iter(summaries.values()))
+    print(f"{'(chance: E[AP] of random)':<28}" + "".join(f"{any_res[c]['chance_AP'][0]:>16.3f}" for c in cols))
+
+    # paired per-query comparison against the per-transition probe (bootstrap over queries)
+    per_query = {n: np.nanmean(np.stack([f["AP"] for f in r.per_fold]), 0) for n, r in results.items()}
+    bootstrap = {}
+    if BASELINE in per_query:
+        print(f"\nper-query AP difference vs {BASELINE} (mean, 95% bootstrap CI over queries, win rate)")
+        for name, ap_q in per_query.items():
+            if name == BASELINE:
+                continue
+            bootstrap[name] = {}
+            for b, m in {"all": np.ones(len(queries), bool), **buckets}.items():
+                bootstrap[name][b] = paired_bootstrap(ap_q[m], per_query[BASELINE][m])
+            d, lo, hi, win = bootstrap[name]["all"]
+            r = bootstrap[name]["rare"]
+            print(f"{name:<28} all {d:+.3f} [{lo:+.3f}, {hi:+.3f}] wins {win:.0%}   rare {r[0]:+.3f} [{r[1]:+.3f}, {r[2]:+.3f}]")
+
+    n_pos = np.stack([(Y[te].sum(0)) for _, te in folds])
+    scored = n_pos[n_pos > 0]
+    print(f"\nheld-out positives per scored (query, fold): median {np.median(scored):.0f}, "
+          f"exactly 1 in {(scored == 1).mean():.0%}; rare bucket exactly 1 in {(n_pos[:, buckets['rare']][n_pos[:, buckets['rare']] > 0] == 1).mean():.0%}")
 
     print("\nP@10 / R@10 (all queries)")
     for name, s in summaries.items():
@@ -102,7 +136,8 @@ def main():
         "queries": [[*q, transition_name(q), int(n)] for q, n in zip(queries, Y.sum(0))],
         "chosen_weight_decay": chosen_wd,
         "summary": summaries,
-        "per_query_AP_mean_over_folds": {n: np.nanmean(np.stack([f["AP"] for f in r.per_fold]), 0).tolist() for n, r in results.items()},
+        "per_query_AP_mean_over_folds": {n: v.tolist() for n, v in per_query.items()},
+        "paired_bootstrap_vs_probe": bootstrap,
     }, indent=1, default=float))
     print(f"\nsaved {out.relative_to(ROOT)}")
 

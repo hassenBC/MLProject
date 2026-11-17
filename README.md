@@ -29,12 +29,15 @@ What we found about the data:
   "transitions above a minimum area"; `data.transitions_from_mask` regenerates them with any threshold.
 - Some "no change" pairs still have up to ~3% changed pixels (small changes below the threshold).
 
+- `ch1`/`cat1` describe the **recent** image and `ch2`/`cat2` the 2015 one: on changed pixels
+  labelled ch1 = vegetation, ch2 = building/impervious, the recent image is greener in 99% of 70
+  pairs (and the reverse for the opposite case). Transitions are stored as (before, after) =
+  (cat2, cat1).
+
 **Open questions for the supervisor**
-1. Is `ch1`/`cat1` the 2015 date (so `cat1 -> cat2` = before -> after)? The code assumes so.
+1. Confirm the channel order above.
 2. Exact area threshold used to build `PROMPT15`?
-3. Are pair ids spatially correlated (neighbouring tiles)? If so, a random split leaks; we may need
-   a spatial / zone-based split.
-4. Which DINO model produced the embeddings (ViT-L/16-like: 1024-d, 32x32 grid)?
+3. Which DINO model produced the embeddings (ViT-L/16-like: 1024-d, 32x32 grid)?
 
 ## Setup
 
@@ -42,7 +45,7 @@ What we found about the data:
 uv sync                                   # creates .venv with torch, sklearn, tifffile, ...
 uv run python scripts/prepare_data.py     # extract zips, write data/processed/{pairs,splits}.json
 uv run python scripts/cache_features.py   # pool embeddings -> data/processed/features.npz
-uv run python scripts/evaluate.py         # baselines on the test split
+uv run python scripts/run_cv.py           # spatial 5-fold CV of all methods (~20 min on GPU)
 uv run pytest
 ```
 
@@ -52,29 +55,68 @@ uv run pytest
 src/change_retrieval/
   data.py       paths, class names, label parsing, mask -> transitions, embedding loading
   features.py   patch change map (cosine distance) and pooled pair descriptors
-  baselines.py  random, change-magnitude (class-agnostic), linear probe per transition
+  models.py     GPU logistic regression; per-transition, factorized, back-off and oracle rankers
+  evaluation.py spatial groups and folds, per-fold metrics, chance AP, paired bootstrap
+  baselines.py  sklearn baselines used by the older evaluate.py
   metrics.py    AP / mAP, P@k, R@k for [n_pairs, n_queries] score matrices
-scripts/        prepare_data, cache_features, evaluate
+scripts/        prepare_data, cache_features, run_cv (main), evaluate (legacy)
 tests/          unit tests for metrics and data helpers
 notebooks/      exploration
 outputs/        evaluation results (json, not versioned)
 ```
 
-## Evaluation protocol
+## Evaluation protocol (`scripts/run_cv.py`)
 
-- Database = pairs of the eval split; query = a transition; a pair is relevant if it contains it.
-- Queries are restricted to transitions with >= 5 positives in train and >= 3 in test (configurable),
-  because most of the 151 transitions are too rare to learn or measure.
-- Metrics: mAP (main), P@k, R@k, macro-averaged over queries. A random ranking scores ~prevalence.
-- Split: random 60/20/20 by pair, seed 0 (see open question 3).
+- Query = a transition (before -> after); database = the pairs of a held-out fold; a pair is
+  relevant if it contains the transition.
+- Queries: the 117 transitions with >= 3 positive pairs in the dataset, bucketed by frequency:
+  common (>= 30 pairs, 19 queries), medium (10-29, 52), rare (3-9, 46).
+- 5-fold **spatial** cross-validation: tiles within 5 km (single linkage on tile coordinates)
+  form a group (391 groups, max 17 tiles) and a group never straddles train/test. 12% of tiles
+  have a direct neighbour 102 m away, so a random split leaks.
+- Weight decay is tuned on an inner spatial split of each training fold.
+- Metrics: mAP (main), P@10, R@10, mean +- std over folds, plus a paired bootstrap over queries
+  against the per-transition probe. Chance level is the simulated expected AP of a random
+  ranking (~0.04), which is about twice the prevalence at these positive counts.
+- Caveat: held-out positives per (query, fold) have median 3; 54% of rare cells have a single
+  positive, so rare-bucket AP is noisy.
 
-## Baselines
+`scripts/evaluate.py` is the older single random split, kept for quick checks only.
 
-- `random`: lower bound.
-- `change_magnitude`: ranks by mean patch cosine distance between dates; same ranking for every
-  query. Measures how far "find what changed" gets you without semantics.
-- `linear_probe`: one logistic regression per transition on change-weighted pooled embeddings
-  (`chg1`, `chg2`, their difference, change stats). First supervised reference.
+## Methods and results (5-fold spatial CV, mAP)
+
+| method | all | common | medium | rare |
+|---|---|---|---|---|
+| random | 0.040 | 0.069 | 0.035 | 0.030 |
+| change magnitude (no learning) | 0.068 | 0.078 | 0.065 | 0.066 |
+| per-transition probe | 0.234 +- 0.020 | 0.287 | 0.245 | 0.182 |
+| **factorized from/to** | **0.337 +- 0.014** | 0.380 | 0.342 | **0.301** |
+| factorized, joint inputs | 0.327 | 0.366 | 0.332 | 0.294 |
+| back-off probe | 0.337 +- 0.018 | 0.382 | 0.345 | 0.294 |
+| ablation: presence only (global means) | 0.153 | 0.133 | 0.142 | 0.184 |
+| ablation: from only | 0.129 | 0.193 | 0.143 | 0.065 |
+| ablation: to only | 0.196 | 0.194 | 0.174 | 0.233 |
+| ceiling: from/to with true labels | 0.650 | 0.599 | 0.601 | 0.761 |
+| chance (expected random AP) | 0.043 | 0.066 | 0.041 | 0.031 |
+
+- **per-transition probe**: one logistic regression per transition on change-weighted pooled
+  features. Underfits rare transitions (2-6 training positives).
+- **factorized from/to**: two multi-label heads over the 17 classes, "which class disappeared"
+  (2015 features) and "which class appeared" (recent features); score(a -> b) =
+  log P(from a) + log P(to b). +0.111 mAP over the probe (95% CI [+0.087, +0.137]), wins on 85% of
+  queries; covers unseen transitions.
+- **back-off probe**: per-transition logistic regression with the (cross-fitted) factorized
+  score as an offset, so weight decay shrinks it towards from/to. It selects the strongest
+  decay in 4/5 folds and ties from/to: per-transition corrections add nothing at this data size.
+- **ablations**: global-mean features halve the score (0.153), so change-weighted pooling
+  matters; both heads are needed (to-only 0.196, from-only 0.129).
+- **ceiling**: the additive rule confuses a pair with a -> c and d -> b for a -> b (cross-talk);
+  even perfect heads reach only 0.650. Patch-level scoring is the way past it.
+
+Robustness checks (adversarial review): same ranking of methods with 30 km spatial groups,
+across fold seeds, and with labels re-derived from the masks at any pixel threshold; a ranker
+that only puts pairs with many transitions first scores 0.06-0.09, so that is not what the
+factorized model exploits.
 
 ## Ideas for the method
 

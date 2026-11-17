@@ -57,3 +57,40 @@ def test_linear_multilabel_matches_sklearn_optimum():
     ref = LogisticRegression(C=1 / (2 * wd * len(X)), class_weight={0: 1, 1: pw}, tol=1e-10, max_iter=10_000).fit(Xs, y)
     w = m.W.detach().cpu().numpy()[:, 0]
     assert np.corrcoef(w, ref.coef_[0])[0, 1] > 0.9999
+
+
+def test_expected_random_ap_single_positive_is_harmonic():
+    from change_retrieval.evaluation import expected_random_ap
+
+    n = 50
+    exact = sum(1 / k for k in range(1, n + 1)) / n
+    assert abs(expected_random_ap(n, 1, draws=20000) - exact) < 0.005
+
+
+def test_oracle_ceiling_shows_cross_talk():
+    from change_retrieval.models import OracleFromTo
+
+    index = PairIndex(ids=["p", "x", "n"], transitions=[[(10, 1)], [(10, 5), (7, 1)], []])
+    S = OracleFromTo(queries=[(10, 1)]).fit(None, None, index).score(None, np.arange(3))
+    assert S[0, 0] == S[1, 0] == 2 and S[2, 0] == 0  # the cross-talk pair ties the true positive
+
+
+def test_backoff_probe_with_huge_decay_follows_factorized_ranking():
+    from change_retrieval.models import BackoffProbe
+
+    rng = np.random.default_rng(0)
+    n = 120
+    trans = [[(10, 1)] if i % 3 == 0 else [(7, 5)] if i % 3 == 1 else [] for i in range(n)]
+    index = PairIndex(ids=[str(i) for i in range(n)], transitions=trans)
+    feats = {k: rng.normal(size=(n, 6)).astype("float32") for k in ["chg1", "chg2"]}
+    feats["change_stats"] = rng.normal(size=(n, 3)).astype("float32")
+    for i, t in enumerate(trans):  # make the classes linearly visible
+        if t:
+            feats["chg1"][i, 0] += 3 if t[0][0] == 10 else -3
+            feats["chg2"][i, 1] += 3 if t[0][1] == 1 else -3
+    q = [(10, 1), (7, 5)]
+    tr, te = np.arange(0, 90), np.arange(90, n)
+    m = BackoffProbe(q, weight_decay=1e6).fit(feats, tr, index)
+    S, F = m.score(feats, te), m.fact.score(feats, te)
+    for j in range(2):  # W shrunk to ~0 -> same ranking as the factorized prior
+        assert np.corrcoef(np.argsort(np.argsort(S[:, j])), np.argsort(np.argsort(F[:, j])))[0, 1] > 0.99

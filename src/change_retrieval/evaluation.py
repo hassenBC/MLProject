@@ -49,15 +49,39 @@ def query_buckets(Y: np.ndarray, queries: list[Transition]) -> dict[str, np.ndar
     return {b: (n >= lo) & (n <= hi) for b, (lo, hi) in BUCKETS.items()}
 
 
+def expected_random_ap(n: int, n_pos: int, draws: int = 2000, seed: int = 0) -> float:
+    """Monte-Carlo expected AP of a uniformly random ranking of n items with n_pos positives.
+
+    With few positives this is well above the prevalence n_pos / n (e.g. 1 positive in 200:
+    E[AP] = H_200 / 200 = 0.029, prevalence 0.005), so prevalence is not the chance level.
+    """
+    if n_pos == 0:
+        return float("nan")
+    rng = np.random.default_rng(seed)
+    ranks = np.sort(np.argsort(rng.random((draws, n)), axis=1)[:, :n_pos] + 1, axis=1)
+    return float((np.arange(1, n_pos + 1) / ranks).mean(1).mean())
+
+
 def fold_metrics(S: np.ndarray, Y: np.ndarray, k: int = 10) -> dict[str, np.ndarray]:
-    """Per-query AP, P@k, R@k on one fold (NaN where the fold has no positive)."""
+    """Per-query AP, P@k, R@k and expected random AP on one fold (NaN where the fold has no positive)."""
     nq = Y.shape[1]
-    ap, p, r = np.full(nq, np.nan), np.full(nq, np.nan), np.full(nq, np.nan)
+    ap, p, r, rnd = (np.full(nq, np.nan) for _ in range(4))
     for q in range(nq):
         if Y[:, q].any():
             ap[q] = average_precision(S[:, q], Y[:, q])
             p[q], r[q] = precision_recall_at_k(S[:, q], Y[:, q], k)
-    return {"AP": ap, f"P@{k}": p, f"R@{k}": r, "prevalence": np.where(Y.any(0), Y.mean(0), np.nan)}
+            rnd[q] = expected_random_ap(len(Y), int(Y[:, q].sum()))
+    return {"AP": ap, f"P@{k}": p, f"R@{k}": r, "chance_AP": rnd}
+
+
+def paired_bootstrap(ap_a: np.ndarray, ap_b: np.ndarray, n_boot: int = 10_000, seed: int = 0) -> tuple[float, float, float, float]:
+    """Mean per-query AP difference a - b with a 95% bootstrap CI over queries, and the win rate."""
+    d = ap_a - ap_b
+    d = d[np.isfinite(d)]
+    rng = np.random.default_rng(seed)
+    boots = d[rng.integers(0, len(d), (n_boot, len(d)))].mean(1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return float(d.mean()), float(lo), float(hi), float((d > 0).mean())
 
 
 @dataclass
