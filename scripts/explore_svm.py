@@ -27,6 +27,24 @@ import explore_clustering as E
 
 warnings.filterwarnings("ignore")
 BASE_K = [int(k) for k in E.d["k"]]
+BALANCED = False
+
+
+def competitor_features(S):
+    """[N, Q, 3]: how much query q beats the pair's other explanations (look-alike transitions).
+    margin over all other queries, over queries with the same 'after' class (was it really a?),
+    over queries with the same 'before' class (is it really b?). Standardised per fold and query."""
+    Q = np.array(E.QUERIES)
+    Z = E.zfold(S)  # rank scale, comparable across queries
+    out = np.zeros((E.N, E.NQ, 3))
+    for q in range(E.NQ):
+        for c, m in enumerate([np.arange(E.NQ) != q, (Q[:, 1] == Q[q, 1]) & (Q[:, 0] != Q[q, 0]),
+                               (Q[:, 0] == Q[q, 0]) & (Q[:, 1] != Q[q, 1])]):
+            out[:, q, c] = Z[:, q] - (Z[:, m].max(1) if m.any() else Z[:, q] * 0 - 10)
+    for f in range(E.NF):
+        i = E.FOLD == f
+        out[i] = (out[i] - out[i].mean(0)) / (out[i].std(0) + 1e-9)
+    return out
 
 
 def base_scores():
@@ -57,7 +75,7 @@ def features(tk):
 
 def pair_diffs(X, S, folds, rng, n_hard=30, n_rand=30):
     """Pairwise differences (pos - neg) for queries in `folds`; hard negatives = top of baseline."""
-    D = []
+    D, Wt = [], []
     for f in folds:
         i = np.flatnonzero(E.FOLD == f)
         for q in np.flatnonzero(E.Y[i].sum(0) >= 1):
@@ -66,17 +84,20 @@ def pair_diffs(X, S, folds, rng, n_hard=30, n_rand=30):
             hard = neg[np.argsort(-S[neg, q])[:n_hard]]
             rand = rng.choice(neg, min(n_rand, len(neg)), replace=False)
             negs = np.unique(np.concatenate([hard, rand]))
-            D.append((X[pos, q][:, None] - X[negs, q][None]).reshape(-1, X.shape[2]))
-    D = np.concatenate(D)
-    return np.concatenate([D, -D]), np.r_[np.ones(len(D)), -np.ones(len(D))]
+            d = (X[pos, q][:, None] - X[negs, q][None]).reshape(-1, X.shape[2])
+            D.append(d)
+            Wt.append(np.full(len(d), 1.0 / len(d)))  # every query counts equally
+    D, Wt = np.concatenate(D), np.concatenate(Wt)
+    Wt = Wt / Wt.mean() if BALANCED else np.ones_like(Wt)
+    return np.concatenate([D, -D]), np.r_[np.ones(len(D)), -np.ones(len(D))], np.r_[Wt, Wt]
 
 
 def ranksvm(X, S, C_grid=(1e-6, 1e-5, 1e-4, 1e-3)):
     rng = np.random.default_rng(0)
 
     def fit(folds, C):
-        Dx, Dy = pair_diffs(X, S, folds, rng)
-        return LinearSVC(C=C, loss="squared_hinge", fit_intercept=False, max_iter=5000).fit(Dx, Dy).coef_[0]
+        Dx, Dy, Dw = pair_diffs(X, S, folds, np.random.default_rng(0))
+        return LinearSVC(C=C, loss="squared_hinge", fit_intercept=False, max_iter=5000).fit(Dx, Dy, sample_weight=Dw).coef_[0]
 
     def r2_on(w, f):
         Sf = np.full(S.shape, -np.inf)
@@ -113,7 +134,8 @@ def exemplar_feedback(S, Dq, beta, C=1.0, n_pseudo=40):
                 left[j], step = False, step + 1
                 lab[j] = bool(y[j, q])
                 hits += lab[j]
-                if hits >= 1 and beta > 0 and hits < 2:
+                have_neg = n_pseudo > 0 or any(not v for v in lab.values())
+                if hits >= 1 and beta > 0 and hits < 2 and have_neg:
                     idx = np.array(list(lab) + [p for p in pseudo if p not in lab])
                     t = np.array([lab.get(p, False) for p in idx])
                     m = LinearSVC(C=C, class_weight="balanced", max_iter=2000).fit(X[idx], t).decision_function(X)
@@ -122,7 +144,33 @@ def exemplar_feedback(S, Dq, beta, C=1.0, n_pseudo=40):
     return R
 
 
+def extra():
+    """Critic follow-ups: query-balanced RankSVM, cross-query competitor features, hard-negative exemplar SVM."""
+    global BALANCED
+    S, tk = base_scores()
+    base = E.rank2(S)
+
+    def rep(name, R, picks=""):
+        s = E.summary(R)
+        E.log(f"{name:44s} geo {s['geo']:5.2f} median {s['median']:4.1f} dlog " + "{:+.3f} [{:+.3f}, {:+.3f}]".format(*E.paired(base, R)) + f" {picks}")
+
+    X = features(tk)
+    comp = competitor_features(S)
+    Cg = (1e-4, 1e-3, 1e-2, 1e-1)
+    BALANCED = True
+    two = X[:, :, [3, 7]]
+    R, p, w = ranksvm(two, S, Cg); rep("balanced RankSVM {top8, smooth}", R, p)
+    R, p, w = ranksvm(np.concatenate([two, comp], 2), S, Cg); rep("balanced RankSVM {top8, smooth} + competitors", R, p)
+    E.log("   weights top8, smooth, vs-all, vs-same-after, vs-same-before: " + str(np.round(w.mean(0), 2)))
+    R, p, w = ranksvm(np.concatenate([X, comp], 2), S, Cg); rep("balanced RankSVM all 11 + competitors", R, p)
+    Dq = E.query_descriptors()
+    var = {b: exemplar_feedback(S, Dq, b, n_pseudo=0) for b in [0, 0.25, 0.5, 1, 2]}
+    rep("exemplar-SVM, inspected negatives only", *E.nested(var))
+
+
 def main():
+    if E.os.environ.get("EXTRA"):
+        return extra()
     rows, base = {}, None
     S, tk = base_scores()
     base = E.rank2(S)
