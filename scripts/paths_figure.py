@@ -36,18 +36,23 @@ PATHS = [  # (family, label, dlog, lo, hi)
     ("Feedback while browsing", "cosine to 1st hit (query patches)", -0.003, -0.014, 0.007),
     ("Feedback while browsing", "exemplar-SVM (+ pseudo-negatives)", -0.003, -0.019, 0.012),
     ("Feedback while browsing", "exemplar-SVM (inspected negatives only)", -0.007, -0.025, 0.011),
-]
+    ("New independent methods", "asymmetric head weights", -0.005, -0.020, 0.011),
+    ("New independent methods", "log-sum-exp pooling", 0.067, 0.045, 0.089),
+    ("New independent methods", "change gate (1 - cos DINO)", -0.058, -0.113, -0.006),
+    ("New independent methods", "change gate + 3x3 smoothing", -0.079, -0.129, -0.031),
+]  # noisy-OR pooling (+80%) is off this scale and left out
 FAM = {"Pooling inside a pair": AQUA, "Patch heads": ORANGE, "Re-ranking the pair list": BLUE,
-       "Feedback while browsing": VIOLET}
+       "Feedback while browsing": VIOLET,
+       "New independent methods": RED}
 
 
 def fig_paths():
-    fig, ax = plt.subplots(figsize=(9.5, 7.6))
+    fig, ax = plt.subplots(figsize=(9.5, 9))
     y, ticks, labels, prev = 0, [], [], None
     for fam, lab, d, lo, hi in PATHS:
         if fam != prev:
             y -= 0.6 if prev else 0
-            ax.text(-15.6, y, fam.upper(), fontsize=8.5, color=MUTED, weight="bold", va="center")
+            ax.text(-24, y, fam.upper(), fontsize=8.5, color=MUTED, weight="bold", va="center")
             y -= 1
             prev = fam
         p = (np.exp([d, lo, hi]) - 1) * 100
@@ -59,13 +64,13 @@ def fig_paths():
         y -= 1
     ax.axvline(0, color=INK, lw=1)
     ax.set_yticks(ticks, labels)
-    ax.set_xlim(-6.5, 25)
+    ax.set_xlim(-13.5, 25)
     ax.set_ylim(y + 0.4, 0.8)
     ax.set_xlabel("change in pairs inspected vs logistic baseline (geometric mean, %; 95% CI over queries)")
     ax.grid(axis="x", color=GRIDC, lw=0.8)
     ax.text(-0.4, 0.45, "fewer pairs", ha="right", color=MUTED, fontsize=9)
     ax.text(0.4, 0.45, "more pairs", ha="left", color=MUTED, fontsize=9)
-    ax.set_title("Sixteen paths, one direction that pays: smoothing the patch map (filled = CI excludes 0)")
+    ax.set_title("Twenty paths; what pays: checking the patch changed, and smoothing (filled = CI excludes 0)")
     fig.savefig(FIG / "all_paths.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
 
