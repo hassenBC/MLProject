@@ -71,23 +71,30 @@ class PatchStore:
         self.before = np.vectorize(COL.get)(lab["before"]).astype(np.int64)
         self.after = np.vectorize(COL.get)(lab["after"]).astype(np.int64)
         self.changed = lab["change"].astype(np.float32) >= CHANGE_THRESHOLD
+        soft = processed / "patch_soft.npz"  # optional: per-patch class fractions (scripts/cache_soft_labels.py)
+        if soft.exists():
+            s = np.load(soft)
+            assert list(s["ids"]) == self.ids, "patch_soft.npz is stale: rerun scripts/cache_soft_labels.py"
+            self.soft_before, self.soft_after = s["before"], s["after"]
 
-    def pair(self, i: int, context: bool = False) -> np.ndarray:
+    def pair(self, i: int, context: bool = False, window: int = 3) -> np.ndarray:
         """Patch features of pair row i: [2 dates, 1024 patches, D] float16.
 
-        context=True appends the mean embedding of the 3x3 patch neighbourhood (~10 m), so a
-        linear head sees each patch together with its surroundings (D = 2048).
+        context=True appends the mean embedding of the window x window patch neighbourhood
+        (3x3 ~ 10 m, 5x5 ~ 16 m), so a linear head sees each patch with its surroundings (D = 2048).
         """
         e = np.asarray(self.emb[i])
         if not context:
             return e
         t = torch.as_tensor(e, dtype=torch.float32).reshape(2, GRID, GRID, -1).permute(0, 3, 1, 2)
-        ctx = F.avg_pool2d(t, 3, stride=1, padding=1, count_include_pad=False)
+        ctx = F.avg_pool2d(t, window, stride=1, padding=window // 2, count_include_pad=False)
         ctx = ctx.permute(0, 2, 3, 1).reshape(2, GRID * GRID, -1).numpy().astype(np.float16)
         return np.concatenate([e, ctx], axis=2)
 
-    def sample(self, pairs: np.ndarray, n_changed: int, n_other: int, seed: int = 0, context: bool = False):
-        """Training patches: up to n_changed changed + n_other other patches per pair."""
+    def sample(self, pairs: np.ndarray, n_changed: int, n_other: int, seed: int = 0, context: bool = False,
+               window: int = 3, return_index: bool = False):
+        """Training patches: up to n_changed changed + n_other other patches per pair.
+        return_index=True also returns the (pair row, patch) index of every sampled patch."""
         rng = np.random.default_rng(seed)
         rows, cols = [], []
         for i in pairs:
@@ -99,8 +106,9 @@ class PatchStore:
         rows, cols = np.concatenate(rows), np.concatenate(cols)
         order = np.lexsort((cols, rows))  # sorted access is much faster on the memmap
         rows, cols = rows[order], cols[order]
-        e = np.concatenate([self.pair(r, context)[:, c] for r, c in _group(rows, cols)], axis=1)  # [2, n, D]
-        return e, self.before[rows, cols], self.after[rows, cols], self.changed[rows, cols]
+        e = np.concatenate([self.pair(r, context, window)[:, c] for r, c in _group(rows, cols)], axis=1)  # [2, n, D]
+        out = (e, self.before[rows, cols], self.after[rows, cols], self.changed[rows, cols])
+        return (*out, rows, cols) if return_index else out
 
 
 def _group(rows, cols):
@@ -113,12 +121,15 @@ def _group(rows, cols):
 class LinearHead:
     """L2-regularized linear classifier on GPU, full-batch L-BFGS, inputs kept in float16.
 
-    loss="ce": softmax over classes (targets: int); loss="bce": logistic (targets: bool).
+    loss="ce": softmax over classes (targets: int); loss="soft": softmax with soft targets
+    (targets: [n, n_out] class fractions); loss="bce": logistic (targets: bool).
+    class_weight (ce only): per-class sample weights, normalised to mean 1 over the training targets.
     Same weight-decay convention as models.LinearMultiLabel: penalty wd * mean_k ||W_k||^2.
     """
 
-    def __init__(self, loss: str, weight_decay: float = 1e-3, max_iter: int = 300, chunk: int = 65536):
-        self.loss, self.wd, self.max_iter, self.chunk = loss, weight_decay, max_iter, chunk
+    def __init__(self, loss: str, weight_decay: float = 1e-3, max_iter: int = 300, chunk: int = 65536,
+                 class_weight: np.ndarray | None = None):
+        self.loss, self.wd, self.max_iter, self.chunk, self.cw = loss, weight_decay, max_iter, chunk, class_weight
 
     def fit(self, X: np.ndarray, y: np.ndarray, n_out: int = 1):
         X = torch.as_tensor(X, dtype=torch.float16, device=DEVICE)
@@ -127,8 +138,12 @@ class LinearHead:
         y = torch.as_tensor(y, device=DEVICE)
         d = X.shape[1]
         self.W = torch.zeros(d, n_out, device=DEVICE, requires_grad=True)
-        if self.loss == "ce":
-            counts = torch.bincount(y, minlength=n_out).float()
+        cw = None
+        if self.loss == "ce" and self.cw is not None:
+            cw = torch.as_tensor(self.cw, dtype=torch.float32, device=DEVICE)
+            cw = cw / cw[y].mean()
+        if self.loss in ("ce", "soft"):
+            counts = torch.bincount(y, minlength=n_out).float() if self.loss == "ce" else y.float().sum(0)
             self.b = torch.log((counts + 1) / (counts.sum() + n_out)).clone().requires_grad_(True)
         else:
             p = (y.float().mean() * len(y) + 0.5) / (len(y) + 1)
@@ -144,7 +159,9 @@ class LinearHead:
                 z = self._z(X[s:s + self.chunk])
                 t = y[s:s + self.chunk]
                 if self.loss == "ce":
-                    l = F.cross_entropy(z, t, reduction="sum")
+                    l = F.cross_entropy(z, t, weight=cw, reduction="sum") if cw is None else (cw[t] * F.cross_entropy(z, t, reduction="none")).sum()
+                elif self.loss == "soft":
+                    l = -(t.float() * F.log_softmax(z, 1)).sum()
                 else:
                     l = F.binary_cross_entropy_with_logits(z[:, 0], t.float(), reduction="sum")
                 (l / n).backward()
@@ -166,7 +183,7 @@ class LinearHead:
         out = []
         for s in range(0, len(X), self.chunk):
             z = self._z(X[s:s + self.chunk])
-            out.append(F.log_softmax(z, 1) if self.loss == "ce" else F.logsigmoid(z[:, 0]))
+            out.append(F.log_softmax(z, 1) if self.loss in ("ce", "soft") else F.logsigmoid(z[:, 0]))
         return torch.cat(out)
 
 
@@ -179,33 +196,81 @@ class PatchFromTo:
 
     def __init__(self, queries: list[Transition], weight_decay: float = 1e-3, top_k: int = 8,
                  n_changed: int = 192, n_other: int = 64, use_change: bool = False, context: bool = False,
-                 tied: bool = True, store: PatchStore | None = None, seed: int = 0):
+                 tied: bool = True, store: PatchStore | None = None, seed: int = 0,
+                 soft: bool = False, balance: float = 0.0, shared: bool = False, ctx_before: int = 0,
+                 lam: float = 1.0):
         """use_change: add log P(patch changed) to the patch score. Off by default: it did not
         help (fold 0: 0.426 without vs 0.429 with), and half of the "changed" patches keep
         the same class, so its target is not the query's notion of change.
         tied=False (ablation): pool "was a" and "is b" over patches separately, then add, i.e.
-        drop the same-patch condition."""
+        drop the same-patch condition.
+
+        Before-head variants (the 2015 head is the bottleneck):
+          soft:       both heads trained on per-patch class fractions instead of the majority class
+          balance:    before head class weights (n / (C * n_c)) ** balance (0 = off, 1 = fully balanced)
+          shared:     one head for both dates, with a date indicator input (= per-date class bias)
+          ctx_before: before head only sees its patch + the mean of a ctx_before x ctx_before
+                      neighbourhood (0 = off); the after head keeps the plain patch.
+          lam:        weight of the before term in the score, lam * log P_before(a) + log P_after(b)
+                      (scoring only, no refit; 1 = original rule)."""
+        assert not (shared and (ctx_before or context)), "shared head needs equal before/after inputs"
         self.queries, self.wd, self.k, self.context, self.tied = queries, weight_decay, top_k, context, tied
         self.n_changed, self.n_other, self.use_change, self.seed = n_changed, n_other, use_change, seed
+        self.soft, self.balance, self.shared, self.ctx_before, self.lam = soft, balance, shared, ctx_before, lam
         self.store = store or PatchStore()
         self.a = torch.tensor([COL[q[0]] for q in queries], device=DEVICE)
         self.b = torch.tensor([COL[q[1]] for q in queries], device=DEVICE)
 
+    def _load(self, i: int) -> torch.Tensor:
+        ctx = self.context or self.ctx_before > 0
+        return torch.as_tensor(self.store.pair(i, ctx, self.ctx_before or 3), device=DEVICE)  # [2, 1024, D] fp16
+
+    def _inputs(self, e):
+        """(before-head input, after-head input) from [2, n, D] features."""
+        xb = e[0]
+        xa = e[1] if self.context else e[1][:, :1024]
+        if self.shared:
+            xb = torch.cat([torch.as_tensor(xb), torch.zeros(len(xb), 1, dtype=torch.float16, device=torch.as_tensor(xb).device)], 1)
+            xa = torch.cat([torch.as_tensor(xa), torch.ones(len(xa), 1, dtype=torch.float16, device=torch.as_tensor(xa).device)], 1)
+        return xb, xa
+
     def fit(self, feats, idx, index: PairIndex):
         assert self.store.ids == index.ids, "patch cache is stale: rerun scripts/cache_patches.py"
-        e, yb, ya, yc = self.store.sample(np.asarray(idx), self.n_changed, self.n_other, self.seed, self.context)
-        self.before = LinearHead("ce", self.wd).fit(e[0], yb, N_CLASSES)
-        self.after = LinearHead("ce", self.wd).fit(e[1], ya, N_CLASSES)
+        ctx = self.context or self.ctx_before > 0
+        e, yb, ya, yc, rows, cols = self.store.sample(np.asarray(idx), self.n_changed, self.n_other, self.seed, ctx,
+                                                      self.ctx_before or 3, return_index=True)
+        xb, xa = self._inputs(torch.as_tensor(e))
+        loss = "soft" if self.soft else "ce"
+        tb = self.store.soft_before[rows, cols] if self.soft else yb
+        ta = self.store.soft_after[rows, cols] if self.soft else ya
+        cw = None
+        if self.balance:
+            counts = np.bincount(yb, minlength=N_CLASSES).astype(np.float64)
+            cw = np.where(counts > 0, (counts.sum() / (N_CLASSES * np.maximum(counts, 1))) ** self.balance, 1.0)
+        if self.shared:
+            head = LinearHead(loss, self.wd).fit(torch.cat([xb, xa]), np.concatenate([tb, ta]), N_CLASSES)
+            self.before = self.after = head
+        else:
+            self.before = LinearHead(loss if not self.balance else "ce", self.wd, class_weight=cw).fit(xb, yb if self.balance else tb, N_CLASSES)
+            self.after = LinearHead(loss, self.wd).fit(xa, ta, N_CLASSES)
         if self.use_change:  # change head: the two dates' own embeddings (no context, saves GPU memory)
             self.change = LinearHead("bce", self.wd).fit(np.concatenate([e[0][:, :1024], e[1][:, :1024]], 1), yc)
         return self
 
     @torch.no_grad()
+    def patch_logprobs(self, i: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """[1024 patches, n_classes] before / after terms of the patch score for pair row i:
+        lam * log P_before and log P_after (plain log-probabilities when lam = 1)."""
+        xb, xa = self._inputs(self._load(i))
+        return self.lam * self.before.log_proba(xb), self.after.log_proba(xa)
+
+    @torch.no_grad()
     def patch_scores(self, i: int) -> torch.Tensor:
         """[1024 patches, n_queries] patch-level log-scores for pair row i."""
-        e = torch.as_tensor(self.store.pair(i, self.context), device=DEVICE)  # [2, 1024, D] fp16
-        lb, la = self.before.log_proba(e[0]), self.after.log_proba(e[1])
+        lb, la = self.patch_logprobs(i)
         s = lb[:, self.a] + la[:, self.b]
+        if self.use_change:
+            e = self._load(i)
         if self.use_change:
             s = s + self.change.log_proba(torch.cat([e[0, :, :1024], e[1, :, :1024]], 1))[:, None]
         return s
@@ -224,10 +289,10 @@ class PatchFromTo:
 
     @torch.no_grad()
     def untied_scores(self, i: int):
-        e = torch.as_tensor(self.store.pair(i, self.context), device=DEVICE)
-        lb = self.before.log_proba(e[0])[:, self.a]
-        la = self.after.log_proba(e[1])[:, self.b]
+        lb, la = self.patch_logprobs(i)
+        lb, la = lb[:, self.a], la[:, self.b]
         if self.use_change:
+            e = self._load(i)
             lc = self.change.log_proba(torch.cat([e[0, :, :1024], e[1, :, :1024]], 1))[:, None]
             lb, la = lb + lc, la + lc
         return lb, la

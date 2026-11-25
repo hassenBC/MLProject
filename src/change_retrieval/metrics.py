@@ -16,6 +16,23 @@ def average_precision(scores: np.ndarray, relevant: np.ndarray) -> float:
     return float(average_precision_score(relevant, np.asarray(scores, dtype=np.float64)))
 
 
+def average_precision_listed(scores: np.ndarray, relevant: np.ndarray, listed: np.ndarray) -> float:
+    """AP when only `listed` items are returned (an index list): relevant items that are not
+    listed count as never retrieved (precision 0), instead of being tied last as in
+    `average_precision`. NaN if no relevant items."""
+    relevant, listed = np.asarray(relevant, bool), np.asarray(listed, bool)
+    n_rel = relevant.sum()
+    if n_rel == 0:
+        return float("nan")
+    s, r = np.asarray(scores, np.float64)[listed], relevant[listed]
+    if not r.any():
+        return 0.0
+    from sklearn.metrics import average_precision_score
+
+    # sklearn AP over the listed items, rescaled by the fraction of relevant items that are listed
+    return float(average_precision_score(r, s) * r.sum() / n_rel)
+
+
 def precision_recall_at_k(scores: np.ndarray, relevant: np.ndarray, k: int) -> tuple[float, float]:
     relevant = np.asarray(relevant, dtype=bool)
     k = min(k, len(scores))

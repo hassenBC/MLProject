@@ -14,6 +14,9 @@ embeddings: no image decoding, no deep network training.
 - **Asking both questions on the same 3 m patch helps more** (0.337 -> 0.438).
 - **Most of that gain needs no extra labels.** Trained with the pair's change list alone, the
   patch model reaches 0.421; per-pixel masks add only 0.02.
+- **Retrieval by lookup.** An inverted transition index preserves the ranking quality (0.439 mAP
+  with all transitions, 0.435 with 10 transitions per patch) and answers a query in about 0.001 ms,
+  independently of the database size, whereas scoring every pair takes 95 ms for 50,000 pairs.
 
 ## How it works
 
@@ -31,6 +34,78 @@ average of its best few patches.
 Each head alone lights up large areas: plenty of the photo was grass, and plenty of it is pervious
 now. Only the new path is **both**. Requiring the two answers on the same patch filters out each
 head's own mistakes, which is where most of the gain comes from.
+
+## From ranking to retrieval: the transition index
+
+The patch model above ranks the database by scoring every pair for each query, so the query cost
+grows linearly with the number of pairs. Since a query is a pair of classes (at most 19 x 18 = 342
+transitions), all scores can instead be computed once, when a pair is added, and stored in an
+inverted index.
+
+**Indexing.** Each pair is processed once:
+1. The two heads are applied to its 1024 patches. This gives, for every patch, the score of every
+   transition: `s_p(a -> b) = log P(was a) + log P(is b)`.
+2. Each patch is assigned to the `top_m` transitions with the highest score (`a != b`). The pair is
+   added to the list of every transition that at least one of its patches was assigned to. A pair
+   with several changes therefore appears in several lists.
+3. In each list, the pair is stored with its score for that transition (mean of its `k` best patch
+   scores), and the list is sorted by score.
+
+**Querying.** A query `a -> b` returns the first entries of the list of `(a, b)`. It requires no
+model evaluation and no pass over the database.
+
+The parameter `top_m` only determines which pairs are listed; it does not change their scores.
+With `top_m` covering all transitions, the index reproduces the ranking of the scan (maximum score
+difference below 3e-6).
+
+**Definitions.**
+- *top_m*: number of transitions each patch is assigned to, namely its `top_m` highest-scoring
+  ones. A small `top_m` gives short lists and little storage, but some pairs are not listed under
+  transitions they contain.
+- *All transitions*: every patch is assigned to all 342 transitions, so every pair appears in every
+  list. This version misses no pair and reproduces the scan exactly, at the highest storage cost.
+- *Relevant pairs*: for a query `a -> b`, the pairs that contain this transition according to the
+  dataset labels (`PROMPT15`).
+
+**Table 1. Retrieval quality and cost of the index** (5 spatial folds, 200 pairs per test fold).
+- *mAP*: mean average precision over the 117 queries.
+- *mAP (rare)*: mAP over the queries with 3-9 positive pairs.
+- *Recall*: share of the relevant pairs that appear in the list of their query.
+- *Storage*: memory needed per pair.
+- *Query time*: time to return the top 10 pairs.
+
+| method | mAP | mAP (rare) | recall | storage per pair | query time |
+|---|---|---|---|---|---|
+| scan (score every pair) | 0.439 | 0.417 | 100% | 152 KB | 0.597 ms |
+| index, all transitions | 0.439 | 0.417 | 100% | 2.7 KB | 0.0007 ms |
+| **index, top_m = 10** | **0.435** | **0.406** | **95%** | **0.47 KB** | **0.0007 ms** |
+| index, top_m = 5 | 0.428 | 0.392 | 88% | 0.32 KB | 0.0007 ms |
+| index, top_m = 3 | 0.419 | 0.383 | 81% | 0.24 KB | 0.0007 ms |
+| index, top_m = 1 | 0.347 | 0.276 | 58% | 0.14 KB | 0.0007 ms |
+
+Indexing costs about 2.4 ms per pair for the heads and 1-2 ms for the insertion, and is done once.
+
+**Scaling.** Query time (top-10 results, CPU) and storage were measured for databases of
+increasing size. As the dataset contains only 1,000 pairs, larger databases were obtained by
+sampling the real pairs with replacement (the 50,000-pair database contains each pair about 50
+times). Since query time and storage depend only on the number of pairs, these databases are used
+for timing only; retrieval quality is measured on the real pairs (Table 1).
+
+**Table 2. Query time and storage as the database grows** (top 10 results, CPU).
+
+| number of pairs | query time: scan | query time: index (top_m = 10) | storage: scan | storage: index (top_m = 10) |
+|---|---|---|---|---|
+| 1,000 | 2.1 ms | 0.0006 ms | 156 MB | 0.5 MB |
+| 5,000 | 11.4 ms | 0.0009 ms | 778 MB | 2.4 MB |
+| 20,000 | 48.9 ms | 0.0007 ms | 3,113 MB | 9.7 MB |
+| 50,000 | 94.7 ms | 0.0008 ms | 7,782 MB | 24 MB |
+
+*Scan*: at query time, the score of every pair is computed from its patches, then the pairs are
+sorted. *Index*: the scores are computed once, when a pair is added, and stored in lists sorted by
+score; at query time, the first 10 entries of the queried list are read.
+
+The query time of the scan grows linearly with the database size, while the query time of the
+index does not depend on it.
 
 ## What the results show
 
@@ -116,6 +191,8 @@ uv run python scripts/cache_features.py    # pooled pair features
 uv run python scripts/cache_patches.py     # patch embeddings (4.2 GB memmap) + patch labels
 uv run python scripts/run_cv.py            # pair-level methods, ~20 min on GPU
 uv run python scripts/run_cv.py --methods factorized_from_to patch_from_to patch_mil   # ~80 min
+uv run python scripts/run_index.py         # transition index vs scan, 5 folds, ~40 min on CPU
+uv run python scripts/scale_index.py       # query time and storage vs database size, ~8 min
 uv run python scripts/qualitative.py       # top-5 retrieval figures -> outputs/figures/
 uv run python scripts/make_figures.py      # README figures -> figures/
 uv run pytest
@@ -129,9 +206,10 @@ src/change_retrieval/
   features.py    change-weighted pooling of patch embeddings
   models.py      GPU logistic regression; pair-level rankers
   patches.py     patch-level heads (per-pixel and pair labels), patch ceiling
+  index.py       inverted transition index (offline insertion, lookup queries)
   evaluation.py  spatial folds, metrics per fold, chance AP, bootstrap
-  metrics.py     AP, P@k, R@k
-scripts/         prepare_data, cache_*, run_cv, qualitative, make_figures
+  metrics.py     AP, AP with unlisted pairs counted as missed, P@k, R@k
+scripts/         prepare_data, cache_*, run_cv, run_index, scale_index, screen, qualitative, make_figures
 figures/         README figures
 ```
 

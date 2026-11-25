@@ -55,6 +55,12 @@ def build(name, queries, p):
         # patch level: before/after/change heads on single patch embeddings, top-k pooled
         "patch_from_to": lambda: PatchFromTo(queries, wd, top_k=k, store=store()),
         "patch_from_to_context": lambda: PatchFromTo(queries, wd, top_k=k, context=True, store=store()),
+        # before-head (2015) variants
+        "patch_soft": lambda: PatchFromTo(queries, wd, top_k=k, soft=True, store=store()),
+        "patch_balanced": lambda: PatchFromTo(queries, wd, top_k=k, balance=0.5, store=store()),
+        "patch_shared": lambda: PatchFromTo(queries, wd, top_k=k, shared=True, store=store()),
+        "patch_ctx5_before": lambda: PatchFromTo(queries, wd, top_k=k, ctx_before=5, store=store()),
+        "patch_lambda": lambda: PatchFromTo(queries, wd, top_k=k, lam=1.0 if p is None else p.get("lam", 1.0), store=store()),
         # patch ablations: with the change head; untied pooling (no same-patch condition)
         "patch_with_change_head": lambda: PatchFromTo(queries, wd, top_k=k, use_change=True, store=store()),
         "patch_untied": lambda: PatchFromTo(queries, wd, top_k=k, tied=False, store=store()),
@@ -69,7 +75,9 @@ def build(name, queries, p):
 
 TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint",
          "factorized_mean_presence", "from_only", "to_only", "backoff_probe", "factorized_no_crosstalk"}
-PATCH_TUNED = {"patch_from_to", "patch_from_to_context", "patch_with_change_head", "patch_untied"}
+PATCH_TUNED = {"patch_from_to", "patch_from_to_context", "patch_with_change_head", "patch_untied",
+               "patch_soft", "patch_balanced", "patch_shared", "patch_ctx5_before", "patch_lambda"}
+LAMBDA_GRID = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]  # before-term weight, scanned without refit (patch_lambda)
 BASELINES = ["per_transition_probe", "factorized_from_to"]
 
 
@@ -87,12 +95,18 @@ def select_params(name, queries, feats, index, tr, groups, seed):
     k_grid = PATCH_K_GRID if name in PATCH_TUNED else [None]
     for wd in grid:
         m = build(name, queries, {"wd": wd, "k": PATCH_K_GRID[0]}).fit(feats, inner_tr, index)
-        for k in k_grid:
-            if k is not None:
-                m.k = k
-            ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
-            if best is None or ap > best[1]:
-                best = ({"wd": wd, "k": k} if k is not None else {"wd": wd}, ap)
+        for lam in (LAMBDA_GRID if name == "patch_lambda" else [None]):
+            if lam is not None:
+                m.lam = lam
+            for k in k_grid:
+                if k is not None:
+                    m.k = k
+                ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
+                if best is None or ap > best[1]:
+                    best = ({"wd": wd, "k": k} if k is not None else {"wd": wd}, ap)
+                    if lam is not None:
+                        best[0]["lam"] = lam
+    select_params.last_inner_map = best[1]
     return best[0]
 
 
