@@ -107,6 +107,62 @@ score; at query time, the first 10 entries of the queried list are read.
 The query time of the scan grows linearly with the database size, while the query time of the
 index does not depend on it.
 
+## Clustering: one shared space instead of two heads
+
+Instead of a before head and an after head, every patch embedding of **both dates** is placed in
+one shared space where each land-cover class has a region (prototypes, clusters or mixture
+components). One region model gives every point a soft membership `m(class | z)`, and a change is
+a patch that moved between regions:
+
+    s_p(a -> b) = log m(a | z_2015) + log m(b | z_recent) + beta * log ||z_recent - z_2015||
+
+Pair score = mean of the top-k patch scores, as above. `k` and `beta` (grid 0 to 16) are tuned on
+an inner split. For a fair comparison the logistic heads get the **same move term** (distance in
+the LDA or the raw standardised space), with weight decay, `k` and `beta` tuned on the same split.
+
+**Table 3. Clustering methods vs the logistic patch model** (same 5 spatial folds; Δ = mean
+per-query AP difference, 95% bootstrap CI over queries; * = CI excludes 0).
+
+| method | space | regions | mAP | Δ vs logistic | Δ vs logistic + move (raw) |
+|---|---|---|---|---|---|
+| logistic + move | raw distance | two heads | **0.466** | +0.027 [+0.012, +0.043]* | |
+| logistic + move | LDA distance | two heads | 0.448 | +0.008 [-0.003, +0.018] | -0.019 [-0.033, -0.006]* |
+| **prototypes** | **LDA (18-d)** | **one centroid per class** | **0.440** | -0.000 [-0.017, +0.016] | -0.027 [-0.042, -0.013]* |
+| logistic, no move term | | two heads | 0.439 | | -0.027 [-0.043, -0.012]* |
+| k-means | LDA | 128 clusters | 0.438 | +0.001 [-0.013, +0.015] | -0.026 [-0.043, -0.010]* |
+| GMM | LDA | 64 Gaussians | 0.429 | -0.011 [-0.028, +0.004] | -0.038 [-0.056, -0.021]* |
+| k-means | raw | 128 clusters | 0.421 | -0.024 [-0.045, -0.005]* | -0.051 [-0.070, -0.034]* |
+| multi-prototypes | LDA | up to 8 centroids per class | 0.416 | -0.026 [-0.046, -0.007]* | -0.053 [-0.070, -0.036]* |
+| GMM | PCA (64-d) | 64 Gaussians | 0.414 | -0.031 [-0.053, -0.010]* | -0.058 [-0.077, -0.039]* |
+| NCA + prototypes | learned (64-d) | one centroid per class | 0.405 | -0.039 [-0.060, -0.019]* | -0.066 [-0.086, -0.048]* |
+| prototypes | raw | one centroid per class | 0.401 | -0.042 [-0.060, -0.024]* | -0.069 [-0.086, -0.052]* |
+| prototypes (control) | PCA (18-d) | one centroid per class | 0.388 | -0.058 [-0.078, -0.038]* | -0.085 [-0.106, -0.063]* |
+
+- **Given the same move term, the logistic heads win.** Without it they tie LDA + prototypes;
+  with the raw-space move term they are +0.027 [+0.013, +0.042] ahead of it, in all five folds.
+- **The LDA projection helps; region shape is second-order within it; NCA (supervised) does not.**
+  Same regions, raw -> LDA: prototypes +0.042*, k-means +0.025*, GMM +0.019*. Inside LDA, k-means
+  (+0.001) and GMM (-0.011) match one prototype per class; only multi-prototypes trail (-0.026*).
+  NCA vs raw prototypes: +0.003 [-0.014, +0.020]. Other adjacent gaps in the ranking are not
+  significant.
+- **No bucket is LDA's strength.** vs the logistic heads: common +0.009 [-0.009, +0.030], rare
+  +0.002 [-0.032, +0.036]. A rare query has a median of 1 held-out positive per fold (none in 33%
+  of fold-query cells), so rare-bucket differences are mostly noise.
+- **Date mixing is mostly a dimension effect.** A linear 2015-vs-recent classifier on unchanged
+  held-out patches (5 folds) reaches 0.80 in the raw space, 0.64 after PCA-64, 0.55-0.58 after
+  random 18-d projections, 0.55 after PCA-18 and 0.52 after LDA. PCA-18 prototypes mix the dates
+  almost as well yet are the worst method (0.388), so mixing does not explain LDA's gain; its
+  class separation does (region accuracy 0.69 / 0.74 vs 0.57 / 0.61 for PCA-18).
+- **Moving matters, measured on all held-out patches:** changed patches move a median 5.37 units in
+  the LDA space, unchanged ones 2.28; the inner split picks `beta` = 2-3 in every fold.
+- **Speed** (`scripts/cluster_speed.py`, laptop CPU): one fit 40 s vs 271 s for the logistic heads;
+  scoring 8.8 vs 5.8 ms per pair (compute only). Full CV on a V100: 5 min vs 36 min, not like
+  for like (the logistic run tunes 5 weight decays and scores three variants).
+
+Results: `outputs/cluster_cv_shared_20261130_140415.json` (logistic), `..._140418.json`
+(clustering), `outputs/cluster_compare_20261130_145818.json`, `outputs/cluster_diag_shared_20261130_144344.json`.
+Code: `src/change_retrieval/clustering.py`. Diagnostics: `scripts/cluster_diagnostics.py`.
+
 ## What the results show
 
 ![Gain by query frequency](figures/results_by_frequency.png)
@@ -193,6 +249,10 @@ uv run python scripts/run_cv.py            # pair-level methods, ~20 min on GPU
 uv run python scripts/run_cv.py --methods factorized_from_to patch_from_to patch_mil   # ~80 min
 uv run python scripts/run_index.py         # transition index vs scan, 5 folds, ~40 min on CPU
 uv run python scripts/scale_index.py       # query time and storage vs database size, ~8 min
+uv run python scripts/run_clustering.py --baseline   # 9 clustering methods + 3 logistic variants (~45 min on a V100, ~6 h on CPU)
+uv run python scripts/cluster_compare.py outputs/cluster_cv_shared_*.json   # paired CIs per bucket
+uv run python scripts/cluster_diagnostics.py --folds-used 5   # date controls, region accuracy, stillness
+uv run python scripts/cluster_speed.py          # fit / scoring time
 uv run python scripts/qualitative.py       # top-5 retrieval figures -> outputs/figures/
 uv run python scripts/make_figures.py      # README figures -> figures/
 uv run pytest
@@ -207,6 +267,7 @@ src/change_retrieval/
   models.py      GPU logistic regression; pair-level rankers
   patches.py     patch-level heads (per-pixel and pair labels), patch ceiling
   index.py       inverted transition index (offline insertion, lookup queries)
+  clustering.py  shared space for both dates, class regions, change = move between regions
   evaluation.py  spatial folds, metrics per fold, chance AP, bootstrap
   metrics.py     AP, AP with unlisted pairs counted as missed, P@k, R@k
 scripts/         prepare_data, cache_*, run_cv, run_index, scale_index, screen, qualitative, make_figures
