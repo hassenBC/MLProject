@@ -209,6 +209,26 @@ def main():
 
         qr["D_warm"] = per_query(d_warm)
         qr["D_cold"] = float(np.mean([med(lambda a=a, b=b: d_cold(a, b), 1) for a, b in qc[:10]]))
+
+        # D with the clustering rerank (LDA + class centres + move): memberships in memory / recomputed
+        def dp_warm(a, b):
+            r = L.get(a * N_CLASSES + b, empty)[0]
+            j = torch.as_tensor([row[int(i)] for i in r], dtype=torch.long)
+            s = (M0[j, :, a] + M1[j, :, b] + BETA * MV[j]).topk(K, 1).values.mean(1)
+            return r[rank(s).cpu().numpy()]
+
+        def dp_cold(a, b):
+            r = L.get(a * N_CLASSES + b, empty)[0]
+            s = []
+            for i in r:
+                e = np.array(store.emb[int(i)])
+                z0, z1 = sp.transform(e[0], 0), sp.transform(e[1], 1)
+                v = reg.log_member(z0)[:, a] + reg.log_member(z1)[:, b] + BETA * 0.5 * torch.log((z1 - z0).pow(2).sum(1) + 1e-6)
+                s.append(v.topk(K).values.mean())
+            return r[rank(torch.stack(s)).cpu().numpy()] if s else r
+
+        qr["D_proto_warm"] = per_query(dp_warm)
+        qr["D_proto_cold"] = float(np.mean([med(lambda a=a, b=b: dp_cold(a, b), 1) for a, b in qc[:10]]))
         listed = float(np.mean([len(L.get(a * N_CLASSES + b, empty)[0]) / N for a, b in qc]))
 
     store_b = {
