@@ -155,12 +155,60 @@ per-query AP difference, 95% bootstrap CI over queries; * = CI excludes 0).
   class separation does (region accuracy 0.69 / 0.74 vs 0.57 / 0.61 for PCA-18).
 - **Moving matters, measured on all held-out patches:** changed patches move a median 5.37 units in
   the LDA space, unchanged ones 2.28; the inner split picks `beta` = 2-3 in every fold.
-- **Speed** (`scripts/cluster_speed.py`, laptop CPU): one fit 40 s vs 271 s for the logistic heads;
-  scoring 8.8 vs 5.8 ms per pair (compute only). Full CV on a V100: 5 min vs 36 min, not like
-  for like (the logistic run tunes 5 weight decays and scores three variants).
+- **Speed:** Table 4.
+
+### Skipping work, and clustering as an index
+
+- **Motion filter** (`scripts/change_filter.py`): after fitting, patches whose two embeddings barely
+  differ (1 - cos below a threshold set on training pairs) are not scored. Keeping 90% of the truly
+  changed patches scores 42% of all patches; LDA + prototypes stays at 0.440. It skips patches,
+  never whole pairs.
+- **A, hard cells** (`scripts/cluster_index.py`): k-means cells in the LDA space, each named after
+  its majority class; a patch is filed under (cell name 2015, cell name now) if it moved more than
+  tau; a query reads one list, ranked by patch count. Joint-date cells (0.293) and LSH buckets
+  (0.339) do worse.
+- **D:** the pairs listed by A, reranked with the clustering scan's score.
+- **Soft regions** (`scripts/cluster_index_soft.py`): each region keeps a class distribution, each
+  patch is filed under its best few transitions with a weight (region log-probabilities + beta *
+  log move), and a pair scores by its k best weights. No classifier; everything tuned on the inner
+  split.
+
+**Table 4. Accuracy and speed.** mAP and recall: 5 spatial folds. Times: one job on one V100 (`scripts/speed_all.py`),
+fold 1, 200 pairs, 20 queries. *lookup*: under 0.01 ms, the limit of the timer. The LDA solve and
+the hard-cell search run on the CPU even in the GPU run.
+
+| method | mAP | recall | fit | add a pair | one query | kept per pair |
+|---|---|---|---|---|---|---|
+| clustering scan (LDA + prototypes) | 0.440 | 100% | 19 s | 0 | 611 ms | 4.2 MB |
+| + motion filter (90%) | 0.440 | 100% | 19 s | not timed | 440 ms | 1.7 MB |
+| + memberships cached (no filter) | 0.440 | 100% | 19 s | 3.0 ms | 0.19 ms | 160 KB |
+| A: 512 hard cells, tau = 4 | 0.373 | 68% | 19 + 3 s | 3.7 ms | lookup | 136 B |
+| D: 1,024 hard cells, clustering rerank | 0.417 | 69% | 19 + 5 s | 4.7 ms | 81 ms | 4.2 MB |
+| **soft regions, mean of 4 seeds** | **0.428** | 96% | 19 + <1 s | 3.5 ms | lookup | 676 B |
+| logistic scan | 0.439 | 100% | 7-9 s | 0 | 450 ms | 4.2 MB |
+| + motion filter (90%) | 0.443 | 100% | 7-9 s | not timed | 276 ms | 1.7 MB |
+| transition index, top_m = 10 | 0.435 | 95% | 7-9 s | 2.6 ms | lookup | 481 B |
+| transition index, all transitions | 0.439 | 100% | 7-9 s | 2.7 ms | lookup | 2.7 KB |
+
+- **The soft-region index comes close to the clustering scan but does not tie it:** -0.012
+  [-0.023, -0.003]* over 4 k-means seeds (0.433, 0.424, 0.427, 0.427). vs the logistic scan: -0.013
+  [-0.029, +0.003]; vs the transition index with top_m = 10: -0.006 [-0.025, +0.014]; vs hard
+  cells: +0.057 [+0.039, +0.076]*.
+- **Filing a patch under several transitions is what helps** (+0.034 [+0.025, +0.045]*). Per-class
+  regions (-0.001) and neighbour support (+0.003 [-0.001, +0.008]) bring no significant gain.
+- **Doing the work in advance matters more than skipping it.** Skipping still patches: 1.4x; D:
+  7.6x; caching the memberships: about 3,000x; an index: a lookup.
+- **On GPU clustering has no speed or storage advantage over the logistic heads.** On CPU (8 threads, same
+  script) it fits about 5x faster (19 vs 95 s).
+- Caveats: A's tau and D's settings were looked at on the test folds (slightly optimistic), and A
+  and D have one seed. Absolute times vary between jobs, so compare within the table. Not tested:
+  the motion filter before filing, dropping whole pairs with no motion.
 
 Results: `outputs/cluster_cv_shared_20261130_140415.json` (logistic), `..._140418.json`
 (clustering), `outputs/cluster_compare_20261130_145818.json`, `outputs/cluster_diag_shared_20261130_144344.json`.
+Table 4: `outputs/cluster_index_20261201_132018.json`, `cluster_index_soft_20261202_133034.json` and
+`..._rs1` to `_rs3.json`, `change_filter_20261202_103439.json`, `index_baseline_20261203_112553.json`
+(transition index refitted on these folds), `speed_all_cuda_20261203_113854.json`. `outputs/` is not versioned.
 Code: `src/change_retrieval/clustering.py`. Diagnostics: `scripts/cluster_diagnostics.py`.
 
 ## What the results show
@@ -252,7 +300,11 @@ uv run python scripts/scale_index.py       # query time and storage vs database 
 uv run python scripts/run_clustering.py --baseline   # 9 clustering methods + 3 logistic variants (~45 min on a V100, ~6 h on CPU)
 uv run python scripts/cluster_compare.py outputs/cluster_cv_shared_*.json   # paired CIs per bucket
 uv run python scripts/cluster_diagnostics.py --folds-used 5   # date controls, region accuracy, stillness
-uv run python scripts/cluster_speed.py          # fit / scoring time
+uv run python scripts/cluster_index.py --logistic     # hard cells, joint cells, LSH, reranking (~12 min on a V100)
+uv run python scripts/cluster_index_soft.py --region-seed 0   # soft-region index, one seed (~55 min on a V100)
+uv run python scripts/change_filter.py                # motion filter, 5 folds
+uv run python scripts/index_baseline.py               # transition index on the clustering folds
+uv run python scripts/speed_all.py                    # every timing of Table 4, one job (needs the soft-region output)
 uv run python scripts/qualitative.py       # top-5 retrieval figures -> outputs/figures/
 uv run python scripts/make_figures.py      # README figures -> figures/
 uv run pytest

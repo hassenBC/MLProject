@@ -145,6 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--folds-used", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--region-seed", type=int, default=0, help="k-means seed of the regions only: folds, samples and LDA stay the same")
     ap.add_argument("--smoke", action="store_true", help="1 fold, 30 pairs, small grid: a quick check that it runs")
     args = ap.parse_args()
     if args.smoke:
@@ -163,14 +164,14 @@ def main():
     allcfg = configs("S4_neighbour_support")
     res = {s: CVResult(s) for s in STEPS}
     extra = {s: {"chosen": [], "recall": [], "read": [], "bytes_per_pair": [], "insert_ms_per_pair": []} for s in STEPS}
-    out = ROOT / "outputs" / f"cluster_index_soft_{datetime.now():%Y%m%d_%H%M%S}.json"
+    out = ROOT / "outputs" / f"cluster_index_soft_{datetime.now():%Y%m%d_%H%M%S}_rs{args.region_seed}.json"
     t0 = time.time()
 
     def fit_regions(pairs, kinds):
         X, y, date, _ = sample.points(np.asarray(pairs), 120_000, args.seed)
         sp = Space("lda", None, "shared", args.seed).fit(X, y, date)
         Z = sp.transform_many(X, date)
-        return sp, {k: SoftRegions(k, args.seed).fit(Z, y) for k in kinds}
+        return sp, {k: SoftRegions(k, args.region_seed).fit(Z, y) for k in kinds}
 
     for f, (tr, te) in enumerate(folds[: args.folds_used]):
         # ---- inner split: score every config once, then pick per step
