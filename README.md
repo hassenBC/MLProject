@@ -174,21 +174,27 @@ per-query AP difference, 95% bootstrap CI over queries; * = CI excludes 0).
   split.
 
 **Table 4. Accuracy and speed.** mAP and recall: 5 spatial folds. Times: one job on one V100 (`scripts/speed_all.py`),
-fold 1, 200 pairs, 20 queries. *lookup*: under 0.01 ms, the limit of the timer. The LDA solve and
-the hard-cell search run on the CPU even in the GPU run.
+fold 1, 200 pairs, 20 queries, median of 5 runs; index lookups are the mean of 20,000 back-to-back calls.
+The LDA solve and the hard-cell search run on the CPU even in the GPU run. Fit: second of two runs.
 
 | method | mAP | recall | fit | add a pair | one query | kept per pair |
 |---|---|---|---|---|---|---|
-| clustering scan (LDA + prototypes) | 0.440 | 100% | 19 s | 0 | 611 ms | 4.2 MB |
-| + motion filter (90%) | 0.440 | 100% | 19 s | not timed | 440 ms | 1.7 MB |
-| + memberships cached (no filter) | 0.440 | 100% | 19 s | 3.0 ms | 0.19 ms | 160 KB |
-| A: 512 hard cells, tau = 4 | 0.373 | 68% | 19 + 3 s | 3.7 ms | lookup | 136 B |
-| D: 1,024 hard cells, clustering rerank | 0.417 | 69% | 19 + 5 s | 4.7 ms | 81 ms | 4.2 MB |
-| **soft regions, mean of 4 seeds** | **0.428** | 96% | 19 + <1 s | 3.5 ms | lookup | 676 B |
-| logistic scan | 0.439 | 100% | 7-9 s | 0 | 450 ms | 4.2 MB |
-| + motion filter (90%) | 0.443 | 100% | 7-9 s | not timed | 276 ms | 1.7 MB |
-| transition index, top_m = 10 | 0.435 | 95% | 7-9 s | 2.6 ms | lookup | 481 B |
-| transition index, all transitions | 0.439 | 100% | 7-9 s | 2.7 ms | lookup | 2.7 KB |
+| clustering scan (LDA + prototypes) | 0.440 | 100% | 18 s | 0 | 526 ms | 4.2 MB |
+| + motion filter (90%) | 0.440 | 100% | 18 s | not timed | 362 ms | 1.7 MB |
+| + memberships cached (no filter) | 0.440 | 100% | 18 s | 2.6 ms | 0.18 ms | 156 KB |
+| A: 512 hard cells, tau = 4 | 0.373 | 68% | 18 + 2.4 s | 3.3 ms | 0.8 us | 136 B |
+| D: 1,024 hard cells, clustering rerank | 0.417 | 69% | 18 + 4.6 s | 3.7 ms | 68 ms | 4.2 MB |
+| D, memberships cached | 0.417 | 69% | 18 + 4.6 s | not timed | 0.21 ms | 156 KB |
+| **soft regions, mean of 4 seeds** | **0.428** | 96% | 18 + 0.5 s | 3.0 ms | 0.8 us | 676 B |
+| logistic scan | 0.439 | 100% | 6.5 s | 0 | 408 ms | 4.2 MB |
+| + motion filter (90%) | 0.443 | 100% | 6.5 s | not timed | 242 ms | 1.7 MB |
+| + terms cached | 0.439 | 100% | 6.5 s | 2.0 ms | 0.18 ms | 152 KB |
+| transition index, top_m = 10 | 0.435 | 95% | 6.5 s | 2.4 ms | 0.8 us | 481 B |
+| transition index, all transitions | 0.439 | 100% | 6.5 s | 2.4 ms | 0.8 us | 2.7 KB |
+
+**Scaling, same job (V100).** Databases resampled from the 200 test pairs (timing only); scan over
+stored head outputs vs. transition index (top_m = 10): 1,000 pairs 0.45 ms vs 0.77 us (156 MB vs
+0.48 MB); 5,000: 1.54 ms vs 0.76 us; 20,000: 5.52 ms vs 0.76 us; 50,000: 13.5 ms vs 0.76 us (7.8 GB vs 24 MB).
 
 - **The soft-region index comes close to the clustering scan but does not tie it:** -0.012
   [-0.023, -0.003]* over 4 k-means seeds (0.433, 0.424, 0.427, 0.427). vs the logistic scan: -0.013
@@ -196,8 +202,8 @@ the hard-cell search run on the CPU even in the GPU run.
   cells: +0.057 [+0.039, +0.076]*.
 - **Filing a patch under several transitions is what helps** (+0.034 [+0.025, +0.045]*). Per-class
   regions (-0.001) and neighbour support (+0.003 [-0.001, +0.008]) bring no significant gain.
-- **Doing the work in advance matters more than skipping it.** Skipping still patches: 1.4x; D:
-  7.6x; caching the memberships: about 3,000x; an index: a lookup.
+- **Doing the work in advance matters more than skipping it.** Skipping still patches: 1.5x (clustering), 1.7x
+  (logistic); D: 7.7x; caching the memberships: about 3,000x; an index: a 0.8 us lookup.
 - **On GPU clustering has no speed or storage advantage over the logistic heads.** On CPU (8 threads, same
   script) it fits about 5x faster (19 vs 95 s).
 - Caveats: A's tau and D's settings were looked at on the test folds (slightly optimistic), and A
@@ -208,7 +214,7 @@ Results: `outputs/cluster_cv_shared_20261130_140415.json` (logistic), `..._14041
 (clustering), `outputs/cluster_compare_20261130_145818.json`, `outputs/cluster_diag_shared_20261130_144344.json`.
 Table 4: `outputs/cluster_index_20261201_132018.json`, `cluster_index_soft_20261202_133034.json` and
 `..._rs1` to `_rs3.json`, `change_filter_20261202_103439.json`, `index_baseline_20261203_112553.json`
-(transition index refitted on these folds), `speed_all_cuda_20261203_113854.json`. `outputs/` is not versioned.
+(transition index refitted on these folds), `speed_all_cuda_20261211_111805.json`. `outputs/` is not versioned.
 Code: `src/change_retrieval/clustering.py`. Diagnostics: `scripts/cluster_diagnostics.py`.
 
 ## What the results show

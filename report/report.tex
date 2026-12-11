@@ -1,0 +1,591 @@
+\documentclass[10pt,conference,compsocconf]{IEEEtran}
+
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{multirow}
+
+\newcommand{\ci}[2]{\,[$#1$,\,$#2$]}
+\newcommand{\todo}[1]{\textcolor{red}{#1}}
+\newcommand{\us}{\,\textmu s}
+
+\begin{document}
+
+\title{Retrieving Land-Cover Changes by Lookup:\\Patch Transition Scores, a Shared Clustering Space\\and Inverted Indexes on Frozen DINO Features}
+
+\author{
+  \IEEEauthorblockN{\todo{First author}, \todo{Hassen [surname]}, \todo{Meriem [surname]}}
+  \IEEEauthorblockA{\textit{School of Computer and Communication Sciences, EPFL}\\
+  \todo{name.surname@epfl.ch} \quad Host lab: \todo{lab name}}
+}
+
+\maketitle
+
+\begin{abstract}
+We retrieve, from an archive of bitemporal aerial image pairs, the pairs that contain a given
+land-cover transition (e.g.\ \emph{grass $\rightarrow$ building}), using only frozen DINO patch
+embeddings and linear models. Asking each 3\,m patch ``what was it?'' and ``what is it now?'' raises
+mAP from 0.234 (one classifier per transition) to 0.438. Placing both dates in one LDA space, where a
+change is a move between class regions, ties these classifiers (0.440) and exposes a displacement
+signal that lifts them to 0.466. Since queries come from a closed vocabulary, scores can be filed into
+inverted lists when a pair is added: a query becomes a sub-microsecond lookup at 0.435 mAP, or 0.428
+without any classifier.
+\end{abstract}
+
+\section{Introduction}
+
+Our host lab wants to find, in a large archive of aerial image pairs (2015 vs.\ recent), those that
+contain a given land-cover change $a\rightarrow b$. Unlike change detection~\cite{daudt2018}, which
+processes one pair at a time, this is retrieval: rank the archive so that relevant pairs come first. We
+use frozen DINO embeddings~\cite{caron2021,oquab2024} supplied by the lab and train only linear models.
+
+Two problems drive the work. Most transitions are rare (98 of 117 queries have fewer than 30 positive
+pairs), too few for one classifier each. And scoring every pair for every query grows linearly with the
+archive; the lab asked us to explore clustering to avoid it. We contribute (i) a patch-level from/to
+model (0.234$\rightarrow$0.438 mAP, Sec.~\ref{sec:patch}); (ii) a shared-space clustering ranker and an
+analysis of why it works (Sec.~\ref{sec:cluster}); (iii) inverted indexes for both families
+(Sec.~\ref{sec:index}); (iv) a training-free change score that skips still patches or re-ranks
+(Sec.~\ref{sec:gate}). All methods are timed in one GPU job.
+
+\section{Data, features and evaluation}
+\label{sec:data}
+
+\textbf{Data.} 1{,}000 co-registered pairs of $512\times512$ tiles: a 2015 RGB image, a recent
+RGB+NIR+elevation image, per-pixel land-cover masks for both dates (FLAIR nomenclature~\cite{garioud2023},
+19 classes), a change mask and each pair's transition list. The lab supplied one 1024-d ViT embedding per
+$16\times16$\,px patch ($\approx$3.2\,m), described as ``DINO-like''; we know neither the model nor which
+bands it saw. A patch takes its majority class. Table~\ref{tab:data} shows what shapes our design:
+changes cover a fifth of the patches, transitions are long-tailed, and a held-out fold usually holds only
+1--2 positives per query.
+
+\textbf{Domain shift.} A linear probe tells the date of an \emph{unchanged} patch with 0.80 accuracy:
+the embeddings of the two dates differ systematically. We therefore train one head per date, and a
+shared space must remove this shift first.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{The dataset at a glance (changed patch: $>$50\% of its pixels changed).}
+\label{tab:data}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Pairs (with $\geq$1 listed transition) & 1{,}000 (937)\\
+Classes covering 3--18\% of patches each / below 0.3\% & 12 / 7\\
+Distinct transitions; median per pair & 151; 2\\
+Transitions with $<$3 / 3--9 / 10--29 / $\geq$30 pairs & 34 / 46 / 52 / 19\\
+Queries ($\geq$3 pairs): rare / medium / common & 46 / 52 / 19\\
+Patches changed; pairs with no changed patch & 19.9\%; 5.1\%\\
+Positives per query in a held-out fold: median (rare) & 2 (1)\\
+Query--fold cells with no positive: all (rare) & 15\% (34\%)\\
+Date of an unchanged patch, linear probe accuracy & 0.80\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Robustness of the main comparison to the fold construction (mAP, 5 folds).}
+\label{tab:robust}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Folds & per change & from/to, pair & patch from/to\\
+\midrule
+5\,km groups, seed 0 (main) & 0.234 & 0.337 & 0.438\\
+30\,km groups, seed 0 & 0.225 & 0.349 & 0.449\\
+5\,km groups, fold seed 1 & 0.221 & 0.332 & 0.433\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Features.} Each engineered feature is compared with an alternative. (1)~A change-weighted pair
+descriptor (patch embeddings weighted by their change): with plain averages, pair-level from/to drops
+from 0.337 to 0.153. (2)~A per-patch change score $1-\cos(x_p^{2015},x_p^{\text{now}})$: it separates
+changed patches with AUC 0.91 without training, but alone ranks pairs poorly (0.068 mAP). (3)~An 18-d LDA
+projection, against raw, PCA and NCA spaces (Table~\ref{tab:cluster}).
+
+\textbf{Cross-validation.} Tiles within 5\,km are linked into 392 groups, and 5-fold group
+cross-validation~\cite{roberts2017} (200 test pairs per fold) prevents leakage between neighbours.
+Hyper-parameters are tuned on an \emph{inner split} (one of 4 group-folds of the training pairs), never
+on the held-out fold unless marked $^\dagger$. Method rankings hold with 30\,km groups and another fold
+seed (Table~\ref{tab:robust}).
+
+\textbf{Metrics.} Each query ranks a fold's 200 held-out pairs; folds where it has no positive are
+skipped. \emph{mAP} averages AP over queries within a fold, then over folds. Paired differences
+$\Delta$ average each query's AP over folds first, then the per-query differences, so a query counts
+once in $\Delta$ but up to 5 times in mAP: $\Delta$ is not exactly a difference of mAPs. 95\% intervals:
+10{,}000 bootstrap resamples of queries~\cite{efron1993} (seed 0); $^*$ excludes 0. A second metric
+counts pairs inspected before the second correct one (geometric mean over 376 query--fold cells;
+5{,}000 resamples). Timings: one job on one V100, fold 1, 200 pairs, the same 20 queries, median of 5
+runs; a lookup is the mean of 20{,}000 calls.
+
+\section{Methods}
+
+\subsection{Baselines}
+\emph{Random}; \emph{change magnitude} (mean change score); \emph{one classifier per change}
+(one-vs-rest logistic regression on the change-weighted descriptor); \emph{back-off} (the same, offset
+by the from/to score); \emph{from/to, pair level} (two heads predicting the classes that disappeared and
+appeared, scored $P(\text{from}=a)\,P(\text{to}=b)$). All are L2-regularised logistic regressions
+(L-BFGS, GPU, weight decay in $\{10^{-2},\dots,10^{4}\}$).
+
+\subsection{Patch from/to model}
+\label{sec:patch}
+Two multinomial logistic heads predict each patch's 2015 class and its recent class
+(Fig.~\ref{fig:how}). For query $a\rightarrow b$, patch $p$ scores
+\begin{equation}
+s_p(a\rightarrow b)=\log P_{2015}(a\mid x_p^{2015})+\log P_{\text{now}}(b\mid x_p^{\text{now}}),
+\label{eq:patch}
+\end{equation}
+and a pair scores the mean of its $k$ best patches (\emph{top-$k$ pooling}). Weight decay
+$\in\{0.1,\dots,1000\}$ and $k\in\{4,8,16,32\}$ are tuned on the inner split ($k$=8--16 is chosen). A
+weakly supervised variant learns from transition lists only (multiple-instance top-$k$
+loss~\cite{dietterich1997}; Adam, lr $3\cdot10^{-3}$, 40 epochs, $k$=16).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/pipeline.pdf}
+\caption{The patch from/to model on one held-out pair, query \emph{herbaceous $\rightarrow$ pervious}.
+Each head alone is high over large areas; their product is high only on the new dirt path, which the
+true change mask (outline, never seen by the model) confirms.}
+\label{fig:how}
+\end{figure*}
+
+\subsection{Shared-space clustering}
+\label{sec:cluster}
+Instead of one head per date, both dates go into one space $z=f(x)$ where each class owns a region,
+and a change is a patch that moved between regions:
+\begin{equation}
+\begin{split}
+s_p(a\rightarrow b)={}&\log m(a\mid z_p^{2015})+\log m(b\mid z_p^{\text{now}})\\
+&+\beta\,\tfrac12\log\big(\lVert z_p^{\text{now}}-z_p^{2015}\rVert^2+10^{-6}\big).
+\end{split}
+\label{eq:cluster}
+\end{equation}
+The last term (the \emph{move term}) rewards displacement; $\beta\in[0,16]$ and $k$ are tuned on the
+inner split. $P(r\mid z)$ is a softmax over negative squared distances to the regions, with a
+temperature fitted for calibration~\cite{guo2017}. Clustered regions carry their Laplace-smoothed
+training class distribution, so $m(c\mid z)=\sum_r P(r\mid z)P(c\mid r)$, floored at $10^{-8}$. We cross
+five spaces (raw; PCA-18/64; NCA-64~\cite{goldberger2004}; LDA-18~\cite{fisher1936}) with four region
+types (one or up to 8 centroids per class; 128 k-means~\cite{lloyd1982} clusters; a 64-component GMM).
+
+\subsection{Indexes: answering a query without scoring pairs}
+\label{sec:index}
+With $19\times18=342$ possible queries, scores can be computed once per pair and filed into one
+inverted list per transition~\cite{zobel2006}; a query reads the head of one list. An unlisted pair is
+never returned: \emph{recall} is the share of relevant pairs present in their query's list, and an
+unlisted one counts as a miss in AP.
+
+\textbf{Transition index.} Each patch votes for its \emph{top\_$m$} transitions under
+Eq.~\eqref{eq:patch}; the pair enters each voted list with its pair score (8 bytes). top\_$m$ changes
+membership, not scores: with all transitions the index reproduces the scan.
+
+\textbf{Hard cells (A), rerank (D).} k-means cells in the LDA space take their majority class name. A
+patch that moves more than $\tau$ between differently named cells is filed under (name in 2015, name
+now), and a list ranks pairs by their count of such patches. D reranks A's list with
+Eq.~\eqref{eq:cluster}. Joint-date cells and LSH~\cite{indyk1998} buckets were also tried.
+
+\textbf{Soft-region index.} A without classifiers, with four changes: (S1) regions keep their class
+distribution, patches are weighted by Eq.~\eqref{eq:cluster}, and pairs score by their $k$ best weights;
+(S2) a patch is filed under several transitions; (S3) regions are fitted per class; (S4) weights grow
+when neighbouring patches agree. Settings come from the inner split; we repeat over 4 k-means seeds.
+
+\subsection{Change score: skipping still patches and re-ranking}
+\label{sec:gate}
+A \emph{motion filter} skips patches whose change score is below a threshold that keeps 90\% of
+changed training patches. A \emph{gate} adds $\mu\tilde z_p$ (the standardised change score) to
+Eq.~\eqref{eq:patch}, optionally followed by $3\times3$ smoothing of the score map. $\mu$ and $k$ are
+tuned on the out-of-fold scores of the other four folds; the heads behind those scores saw the held-out
+fold's labels, a mild leak for two scalars.
+
+\section{Results}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/ladder.pdf}
+\caption{From pair-level to patch-level scoring: mAP over all queries and over the rare ones
+(5 folds; per-bucket numbers in Appendix Table~\ref{tab:ladder}).}
+\label{fig:ladder}
+\end{figure}
+
+\textbf{Factorising the query} (Fig.~\ref{fig:ladder}). Separate from/to heads beat one classifier per
+change ($\Delta$=+0.111\ci{+.087}{+.137}$^*$), since rare transitions share classes with common ones; a
+per-change back-off adds nothing. Even with perfect heads, pair-level scoring is capped at 0.650:
+losing $a$ in one place and gaining $b$ in another looks like $a\rightarrow b$. Scoring both on the
+\emph{same patch} removes this cross-talk ($\Delta$=+0.109\ci{+.085}{+.134}$^*$), improving 89 of 117
+queries, rare ones most (0.182$\rightarrow$0.417). Neither pair-level head works alone (0.196, 0.129).
+Transition lists suffice for most of the gain (0.421; pixel masks add +0.020\ci{+.003}{+.039}$^*$).
+Top-10 errors are mostly near misses (Fig.~\ref{fig:near}): 71\% share the before or after class
+with the query, against 26\% for a random wrong pair, e.g.\ conifer vs.\ broadleaf or field vs.\
+grassland. Better heads for look-alike classes, not better pooling, is where the remaining gain lies.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Shared-space clustering (Eq.~\ref{eq:cluster}), 5 folds. $\Delta$: paired per-query
+difference with the patch heads (0.439 when refitted in this run); Sec.~\ref{sec:data} explains why
+$\Delta$ is not the difference of mAPs.}
+\label{tab:cluster}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcr@{}}
+\toprule
+Space & Regions & mAP & $\Delta$ vs.\ heads [95\% CI]\\
+\midrule
+\textbf{LDA-18} & \textbf{one centroid / class} & \textbf{0.440} & 0.000\ci{-.017}{+.016}\\
+LDA-18 & k-means, 128 & 0.438 & +0.001\ci{-.013}{+.015}\\
+LDA-18 & GMM, 64 & 0.429 & $-$0.011\ci{-.028}{+.004}\\
+LDA-18 & $\leq$8 centroids / class & 0.416 & $-$0.026\ci{-.046}{-.007}$^*$\\
+Raw-1024 & k-means, 128 & 0.421 & $-$0.024\ci{-.045}{-.005}$^*$\\
+PCA-64 & GMM, 64 & 0.414 & $-$0.031\ci{-.053}{-.010}$^*$\\
+NCA-64 & one centroid / class & 0.405 & $-$0.039\ci{-.060}{-.019}$^*$\\
+Raw-1024 & one centroid / class & 0.401 & $-$0.042\ci{-.060}{-.024}$^*$\\
+PCA-18 & one centroid / class & 0.388 & $-$0.058\ci{-.078}{-.038}$^*$\\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{Heads + move term} (raw distance)} & \textbf{0.466} & +0.027\ci{+.012}{+.043}$^*$\\
+\multicolumn{2}{@{}l}{Heads + move term (LDA distance)} & 0.448 & +0.008\ci{-.003}{+.018}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/near_misses.pdf}
+\caption{Classes shared with the query by wrong pairs in the patch model's top 10 (top) and by a random
+wrong pair (bottom), over all queries and folds. Most top-10 errors get one side of the transition
+right: they are confusions between look-alike classes, not random noise.}
+\label{fig:near}
+\end{figure}
+
+\textbf{Clustering ties the heads; the space matters} (Table~\ref{tab:cluster}). LDA with one centroid
+per class ties the heads, overall and per bucket (rare: +0.002\ci{-.032}{+.036}, wide because rare-query
+APs are nearly binary). Moving from raw to LDA helps every region type (+0.019$^*$ to +0.042$^*$), while
+the region shape matters little within LDA. Dimension reduction is not the reason: PCA-18 ranks worst.
+LDA removes the date shift (probe 0.80$\rightarrow$0.52), but so does PCA-18 almost (0.55); the gain
+comes from class separation (nearest-region accuracy 0.69 vs.\ 0.57).
+
+\textbf{The displacement signal is the main finding.} Changed patches move a median 5.37 LDA units,
+still ones 2.28, and $\beta$=2--3 is chosen in every fold. Given the same move term, the heads reach
+\textbf{0.466} (+0.027$^*$ over clustering, in all 5 folds), our best ranker. Raw-space distance works
+better than LDA distance (0.448), as LDA discards part of the visual change. The term is per patch, so
+it fits the transition index at no query cost (not yet measured).
+
+\begin{table*}[t]
+\centering\footnotesize
+\caption{Accuracy, speed and storage. mAP and recall: 5 folds. Times: one job on one V100, fold 1,
+200 pairs, 20 queries, median of 5 runs; lookups: mean of 20{,}000 calls. \emph{Fit}: training on
+$\approx$800 pairs (second of two runs; the LDA solve and the cell search run on CPU).
+\emph{Embeddings}: read at query time. \emph{Terms stored}: each patch's class log-probabilities (and
+move) are stored when the pair is added. $^\dagger$Settings looked at on test folds (slightly
+optimistic). $^\ddagger$Mean over the 5 folds (and 4 seeds).}
+\label{tab:speed}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llccccccr@{}}
+\toprule
+Family & Method & mAP & recall & fit & add a pair & one query & stored/pair & $\Delta$ vs.\ heads scan [95\% CI]\\
+\midrule
+\multirow{5}{*}{Patch heads}
+& scan, embeddings (baseline) & 0.439 & 100\% & 6.5\,s & 0 & 408\,ms & 4.2\,MB & --\\
+& scan, embeddings + motion filter & 0.443 & 100\% & 6.5\,s & -- & 242\,ms & 1.7\,MB & \\
+& scan, terms stored & 0.439 & 100\% & 6.5\,s & 2.0\,ms & 0.18\,ms & 152\,KB & 0 (same scores)\\
+& transition index, all transitions & 0.439 & 100\% & 6.5\,s & 2.4\,ms & 0.8\us & 2.7\,KB & 0 (same scores)\\
+& transition index, top\_$m$=10 & 0.435 & 95\% & 6.5\,s & 2.4\,ms & 0.8\us & 481\,B & \\
+\midrule
+\multirow{7}{*}{Clustering}
+& scan, embeddings (LDA + centroids) & 0.440 & 100\% & 18\,s & 0 & 526\,ms & 4.2\,MB & 0.000\ci{-.017}{+.016}\\
+& scan, embeddings + motion filter & 0.440 & 100\% & 18\,s & -- & 362\,ms & 1.7\,MB & \\
+& scan, terms stored & 0.440 & 100\% & 18\,s & 2.6\,ms & 0.18\,ms & 156\,KB & \\
+& A: 512 hard cells, $\tau$=4$^\dagger$ & 0.373 & 68\% & 18+2.4\,s & 3.3\,ms & 0.8\us & 136\,B$^\ddagger$ & $-$0.070$^*$\\
+& D: 1{,}024 cells + rerank, embeddings$^\dagger$ & 0.417 & 69\% & 18+4.6\,s & 3.7\,ms & 68\,ms & 4.2\,MB & $-$0.024$^*$\\
+& D, terms stored$^\dagger$ & 0.417 & 69\% & 18+4.6\,s & -- & 0.21\,ms & 156\,KB & \\
+& \textbf{soft-region index (4 seeds)} & \textbf{0.428} & 96\% & 18+0.5\,s & 3.0\,ms & 0.8\us & 676\,B$^\ddagger$ & $-$0.013\ci{-.029}{+.003}\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/tradeoff.pdf}
+\caption{Accuracy against query time (Table~\ref{tab:speed}). Storing per-patch terms when a pair is
+added moves a scan left by more than three orders of magnitude, an index by six; skipping still
+patches, by less than 2$\times$.}
+\label{fig:tradeoff}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/topm.pdf}
+\caption{Transition index: accuracy against storage as each patch votes for $m$ transitions (labels:
+$m$ and recall; 5 folds). Rare queries lose first when lists are pruned. Values: Appendix
+Table~\ref{tab:topm}.}
+\label{fig:topm}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/scaling.pdf}
+\caption{Query time against database size, in the job of Table~\ref{tab:speed} (V100; databases
+resampled from the 200 test pairs, timing only). The scan grows linearly; a lookup does not.
+Storage: Appendix Table~\ref{tab:scaling}.}
+\label{fig:scaling}
+\end{figure}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Soft-region index, cumulative steps (mean of 4 seeds; A: one seed). Listed: share of the
+database in a query's list.}
+\label{tab:soft}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Step & mAP & rare & recall & listed & B/pair\\
+\midrule
+A: hard cells, counted & 0.373 & 0.363 & 68\% & 14\% & 136\\
+S1: class mix, weights, top-$k$ & 0.395 & 0.376 & 77\% & 28\% & 269\\
+S2: + several transitions/patch & 0.425 & 0.405 & 98\% & 73\% & 832\\
+S3: + regions within each class & 0.424 & 0.402 & 98\% & 73\% & 826\\
+S4: + neighbour support & 0.428 & 0.400 & 96\% & 61\% & 676\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Indexes} (Table~\ref{tab:speed}, Fig.~\ref{fig:tradeoff}). At top\_$m$=10 the transition index
+keeps 95\% recall for $-$0.004 mAP in 481\,B per pair, 320$\times$ less than stored head outputs and
+8{,}700$\times$ less than embeddings (Fig.~\ref{fig:topm}); below top\_$m$=5, rare queries lose most, as their pairs are the first to
+drop out of the lists. On up to 50{,}000 resampled
+pairs, a scan over stored outputs grows linearly (0.45$\rightarrow$13.5\,ms) while a lookup stays at
+0.8\us\ (Fig.~\ref{fig:scaling}). Hard cells lose 32\% of relevant pairs by giving each patch one
+label, and reranking (D) cannot recover them. The soft-region index recovers most (0.428, 96\% recall,
++0.057$^*$ over A), almost entirely by filing patches under several transitions (S2: +0.034\ci{+.025}{+.045}$^*$,
+Table~\ref{tab:soft}); per-class regions ($-$0.001) and neighbour support (+0.003\ci{-.001}{+.008})
+add nothing significant, though S4 shortens the lists (73\%$\rightarrow$61\% of the database). It trails the clustering scan ($-$0.012$^*$) and ties the transition index
+($-$0.006\ci{-.025}{+.014}), which is smaller and cheaper to fill.
+
+\textbf{Speed.} Precomputing matters far more than skipping: the motion filter speeds a scan up
+1.5--1.7$\times$, D 7.7$\times$, stored terms $\approx$3{,}000$\times$, and an index answers in 0.8\us.
+On GPU, clustering is slower than the heads at every stage.
+
+\textbf{Change score.} The motion filter scores 42\% of patches without losing mAP. As a gate it cuts
+the pairs inspected before the second hit by 5.6\%\ci{-10.7}{-0.6}$^*$, and by 7.6\%\ci{-12.1}{-3.1}$^*$
+with $3\times3$ smoothing (6.16$\rightarrow$5.69; random order: 78.6), at $\mu$=0.25--0.5. Of 22
+re-ranking variants (Table~\ref{tab:paths}), pair-to-pair methods (kNN, MMR~\cite{carbonell1998},
+feedback) gave nothing, and SVM variants~\cite{joachims2002,rahimi2007} hurt or merely reproduced
+smoothing.
+
+\section{Discussion and limitations}
+Clustering is an alternative to the classifiers, not an improvement: it ties them and gives the only
+classifier-free index. Its lasting contribution is the displacement signal. Speed comes from
+precomputation, which the closed query vocabulary allows; cells work as buckets only with soft
+memberships.
+
+\textbf{Limitations.} With 1--2 positives per query and fold, rare-query differences below
+$\sim$0.03 mAP are not resolved. We compared several dozen variants without multiplicity correction.
+The per-transition baseline pools each pair; a per-patch multiple-instance classifier would be
+stronger. Scaling used resampled pairs, and A and D settings saw test folds.
+
+\section{Conclusion}
+Asking each patch what it was and what it is gives a label-efficient ranker (0.438 mAP); the displacement
+signal exposed by a shared clustering space lifts it to 0.466; inverted lists answer queries in constant
+time (0.435 with classifiers, 0.428 without). Next: an index on heads + move, filtering before filing,
+and $10^5$ real pairs.
+
+\clearpage
+\section*{Ethical risks}
+\emph{Risk.} A tool that finds, across a regional archive, which properties gained a building or a
+swimming pool is an enforcement tool. Tax administrations already use aerial imagery and machine
+learning to detect undeclared pools and extensions (e.g.\ the French DGFiP ``Foncier innovant''
+programme~\cite{dgfip}). The impacted stakeholders are property owners and residents, who did not
+consent to this analysis and are indirect stakeholders of our project. The negative impact is a false
+positive turning into an inspection, a fine or a tax reassessment, falling hardest on those least able
+to contest it. We judge the likelihood of misuse as moderate (the data are public orthophotos and the
+method is cheap) and the severity as moderate to high for the individuals concerned.
+
+\emph{Evaluation.} We measured the error profile that matters for this risk: at 0.44 mAP most returned
+pairs are \emph{not} correct, wrong pairs in the top 10 are mostly near misses between look-alike
+classes (e.g.\ conifer vs.\ broadleaf, field vs.\ grassland), and rare transitions are the least
+reliable (a median of 1 test positive per fold). The output therefore cannot serve as evidence of a
+change on its own.
+
+\emph{How we took it into account.} We designed and evaluated the system as a ranking for a human
+inspector (our second metric counts pairs a person inspects, not automatic decisions), we report
+per-frequency errors and near-miss examples rather than a single score, and the tool returns tiles,
+never owners or addresses. We could not prevent downstream use: retrieval on public imagery is
+dual-use by nature. We therefore recommend that any deployment keep a human verification step and an
+appeal path, as required for automated administrative decisions in several European jurisdictions.
+
+\section*{Acknowledgements}
+We thank \todo{the host lab and PhD supervisor} for the data, embeddings and guidance, and EPFL SCITAS
+for access to the Izar GPU cluster.
+
+\begin{thebibliography}{99}\footnotesize
+\bibitem{caron2021} M.~Caron, H.~Touvron, I.~Misra, H.~J\'egou, J.~Mairal, P.~Bojanowski, A.~Joulin,
+``Emerging properties in self-supervised vision transformers,'' \emph{ICCV}, 2021.
+\bibitem{oquab2024} M.~Oquab \emph{et al.}, ``DINOv2: Learning robust visual features without
+supervision,'' \emph{TMLR}, 2024.
+\bibitem{garioud2023} A.~Garioud \emph{et al.}, ``FLAIR: a country-scale land cover semantic
+segmentation dataset from multi-source optical imagery,'' \emph{NeurIPS Datasets and Benchmarks}, 2023.
+\bibitem{daudt2018} R.~Caye~Daudt, B.~Le~Saux, A.~Boulch, ``Fully convolutional siamese networks for
+change detection,'' \emph{ICIP}, 2018.
+\bibitem{roberts2017} D.~R.~Roberts \emph{et al.}, ``Cross-validation strategies for data with
+temporal, spatial, hierarchical, or phylogenetic structure,'' \emph{Ecography}, 40(8), 2017.
+\bibitem{efron1993} B.~Efron, R.~J.~Tibshirani, \emph{An Introduction to the Bootstrap}. Chapman \&
+Hall, 1993.
+\bibitem{dietterich1997} T.~G.~Dietterich, R.~H.~Lathrop, T.~Lozano-P\'erez, ``Solving the
+multiple instance problem with axis-parallel rectangles,'' \emph{Artificial Intelligence}, 89, 1997.
+\bibitem{guo2017} C.~Guo, G.~Pleiss, Y.~Sun, K.~Q.~Weinberger, ``On calibration of modern neural
+networks,'' \emph{ICML}, 2017.
+\bibitem{fisher1936} R.~A.~Fisher, ``The use of multiple measurements in taxonomic problems,''
+\emph{Annals of Eugenics}, 7(2), 1936.
+\bibitem{goldberger2004} J.~Goldberger, S.~Roweis, G.~Hinton, R.~Salakhutdinov, ``Neighbourhood
+components analysis,'' \emph{NIPS}, 2004.
+\bibitem{lloyd1982} S.~Lloyd, ``Least squares quantization in PCM,'' \emph{IEEE Trans.\ Inf.\
+Theory}, 28(2), 1982.
+\bibitem{zobel2006} J.~Zobel, A.~Moffat, ``Inverted files for text search engines,'' \emph{ACM
+Computing Surveys}, 38(2), 2006.
+\bibitem{indyk1998} P.~Indyk, R.~Motwani, ``Approximate nearest neighbors: towards removing the
+curse of dimensionality,'' \emph{STOC}, 1998.
+\bibitem{carbonell1998} J.~Carbonell, J.~Goldstein, ``The use of MMR, diversity-based reranking for
+reordering documents and producing summaries,'' \emph{SIGIR}, 1998.
+\bibitem{joachims2002} T.~Joachims, ``Optimizing search engines using clickthrough data,''
+\emph{KDD}, 2002.
+\bibitem{rahimi2007} A.~Rahimi, B.~Recht, ``Random features for large-scale kernel machines,''
+\emph{NIPS}, 2007.
+\bibitem{malisiewicz2011} T.~Malisiewicz, A.~Gupta, A.~A.~Efros, ``Ensemble of exemplar-SVMs for
+object detection and beyond,'' \emph{ICCV}, 2011.
+\bibitem{paszke2019} A.~Paszke \emph{et al.}, ``PyTorch: an imperative style, high-performance deep
+learning library,'' \emph{NeurIPS}, 2019.
+\bibitem{pedregosa2011} F.~Pedregosa \emph{et al.}, ``Scikit-learn: machine learning in Python,''
+\emph{JMLR}, 12, 2011.
+\bibitem{dgfip} \todo{Direction g\'en\'erale des Finances publiques (France), ``Foncier innovant''
+programme: detection of undeclared swimming pools from aerial images, 2022. [verify exact source]}
+\end{thebibliography}
+
+\clearpage
+\appendix
+
+\subsection{Use of AI tools}
+\todo{Adjust to what each team member actually did.} We used Claude Code (Anthropic, Claude models)
+as a coding and analysis assistant throughout the project: to write and refactor parts of the
+Python code (data pipeline, GPU logistic regression, clustering rankers, indexes, benchmarks), to
+run and monitor cross-validation jobs on the Izar cluster, to compute paired bootstrap intervals,
+to produce figures and internal result pages, and to draft this report from those results. Every
+number in this report comes from our scripts' output files; we reviewed the code, re-ran the
+experiments and checked the text against the outputs. Several corrections came from this checking,
+e.g.\ an early claim that the soft-region index ties the clustering scan rested on a single lucky
+k-means seed and was withdrawn after repeating over 4 seeds. The authors take full responsibility for
+the content.
+
+\subsection{Reproducibility}
+Code: \todo{\url{https://github.com/USER/REPO/tree/COMMIT}}. Data: \todo{not public; provided by the
+host lab (state how others can obtain it)}. \texttt{uv sync} installs the pinned environment
+(Python $\geq$3.11, PyTorch~\cite{paszke2019} with CUDA 12.6, scikit-learn~\cite{pedregosa2011});
+\texttt{prepare\_data.py}, \texttt{cache\_features.py} and \texttt{cache\_patches.py} build the inputs.
+Each table and figure comes from one script in \texttt{scripts/}:
+
+{\scriptsize
+aggedright
+\begin{tabular}{@{}ll@{}}
+Table \ref{tab:data} & \texttt{report\_stats.py}\\
+Table \ref{tab:ladder} & \texttt{run\_cv.py}\\
+Table \ref{tab:cluster} & \texttt{run\_clustering.py --baseline}\\ & then \texttt{cluster\_compare.py}\\
+Tables \ref{tab:speed}, \ref{tab:scaling} & \texttt{speed\_all.py}\\
+Table \ref{tab:robust} & \texttt{run\_cv.py --link-m 30000}\\ & \texttt{run\_cv.py --seed 1}\\
+Table \ref{tab:topm} & \texttt{run\_index.py}\\
+Table \ref{tab:soft} & \texttt{cluster\_index\_soft.py}\\ & \quad\texttt{--region-seed 0..3}\\
+Table \ref{tab:paths} & \texttt{explore\_clustering.py},\\ & \texttt{explore\_svm.py}, \texttt{explore\_new.py}\\
+Fig.~\ref{fig:how} & \texttt{report\_figure.py --pipeline}\\
+Fig.~\ref{fig:tradeoff} & \texttt{report\_figure.py}\\
+Figs.~\ref{fig:near}, \ref{fig:ladder}, \ref{fig:topm}, \ref{fig:scaling} & \texttt{report\_figure.py}\\
+\end{tabular}\par}
+
+Seeds: folds 0, inner split 100, bootstrap
+0, k-means 0--3. Run times on one V100: patch heads $\approx$80\,min for 5 folds; clustering grid
+$\approx$45\,min; soft-region index $\approx$55\,min per seed.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{From pair-level to patch-level scoring (mAP, 5 folds).}
+\label{tab:ladder}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & all & common & medium & rare\\
+\midrule
+Random & 0.040 & 0.069 & 0.035 & 0.030\\
+Change magnitude (no learning) & 0.068 & 0.078 & 0.065 & 0.066\\
+One classifier per change & 0.234 & 0.287 & 0.245 & 0.182\\
+Back-off to from/to & 0.337 & 0.382 & 0.345 & 0.294\\
+From/to, pair level & 0.337 & 0.380 & 0.342 & 0.301\\
+\quad same, with perfect heads (ceiling) & 0.650 & 0.599 & 0.601 & 0.761\\
+Patch from/to, pair labels only & 0.421 & 0.461 & 0.427 & 0.385\\
+\textbf{Patch from/to, pixel labels} & \textbf{0.438} & \textbf{0.469} & \textbf{0.440} & \textbf{0.417}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Transition index vs.\ top\_$m$ (5 folds; rare: 3--9 positives). Scan storage: stored head
+outputs.}
+\label{tab:topm}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & mAP & mAP rare & recall & storage/pair\\
+\midrule
+scan & 0.439 & 0.417 & 100\% & 152\,KB\\
+index, all transitions & 0.439 & 0.417 & 100\% & 2.7\,KB\\
+index, top\_$m$=10 & 0.435 & 0.406 & 95\% & 0.47\,KB\\
+index, top\_$m$=5 & 0.428 & 0.392 & 88\% & 0.32\,KB\\
+index, top\_$m$=3 & 0.419 & 0.383 & 81\% & 0.24\,KB\\
+index, top\_$m$=1 & 0.347 & 0.276 & 58\% & 0.14\,KB\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Query time and storage vs.\ database size, in the job of Table~\ref{tab:speed} (V100).
+Databases resampled from the 200 test pairs (timing only). Scan: top-$k$ pooling over the stored head
+outputs of every pair. Index: transition index, top\_$m$=10, first 10 entries of one list.}
+\label{tab:scaling}
+\begin{tabular}{@{}rcccc@{}}
+\toprule
+pairs & query: scan & query: index & storage: scan & storage: index\\
+\midrule
+1{,}000 & 0.45\,ms & 0.77\us & 156\,MB & 0.48\,MB\\
+5{,}000 & 1.54\,ms & 0.76\us & 778\,MB & 2.4\,MB\\
+20{,}000 & 5.52\,ms & 0.76\us & 3{,}113\,MB & 9.6\,MB\\
+50{,}000 & 13.5\,ms & 0.76\us & 7{,}782\,MB & 24\,MB\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{The 22 re-ranking variants on the patch heads: change in pairs inspected before the 2nd
+correct one (geometric mean; negative is better). n.r.: interval not recorded, only its sign.}
+\label{tab:paths}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Variant & change [95\% CI]\\
+\midrule
+Change gate + $3\times3$ smoothing & $-$7.6\%\ci{-12.1}{-3.1}$^*$\\
+Change gate & $-$5.6\%\ci{-10.7}{-0.6}$^*$\\
+$3\times3$ smoothing of the patch map & $-$3.3\%$^*$ (n.r.)\\
+RankSVM, query-balanced (input: smoothing) & $-$3.2\%\ci{-5.5}{-0.8}$^*$\\
+Exemplar-SVM feedback~\cite{malisiewicz2011} & $-$0.7\%\ci{-2.5}{+1.1}\\
+Asymmetric head weights & $-$0.5\%\ci{-2.0}{+1.1}\\
+RBF random features + logistic & +1.6\%\ci{-1.4}{+5.1}\\
+RankSVM fusion of 11 poolings & +1.8\%\ci{-1.5}{+5.3}\\
+RankSVM + look-alike margins & +3.5\%\ci{-2.0}{+9.4}\\
+Log-sum-exp pooling & +6.9\%\ci{+4.6}{+9.3}$^*$\\
+Linear SVM heads & +9.7\%\ci{+4.6}{+15.8}$^*$\\
+Strongest connected region & +11.1\%$^*$ (n.r.)\\
+RBF random features + SVM & +12.1\%\ci{+5.4}{+20.1}$^*$\\
+Noisy-OR pooling & +80\%\ci{+61}{+101}$^*$\\
+kNN propagation, MMR, 4 feedback variants, & \multirow{2}{*}{interval includes 0}\\
+\quad k-means codebook, smoothed class probabilities & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

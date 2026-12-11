@@ -6,6 +6,10 @@ Rules that make the rows comparable:
     the motion filter keeps, so filtered and unfiltered methods pay for reading the same way;
   - adding a pair = the whole chain from read to the sorted lists (or to the cached terms);
   - the same 20 queries for every method; median of --repeats runs (3 for cold scans).
+Index lookups are timed as the mean of LOOKUP_LOOP back-to-back calls (perf_counter_ns), since a
+single lookup is below the timer's resolution. Scaling: databases of 1k-50k pairs resampled from the
+200 test pairs (timing only), scanned from stored per-patch terms on the GPU, and the transition index
+(top_m = 10) rebuilt at each size.
 Settings: k = 8, beta = 2, tau = 4 for scans and hard cells; soft regions use the tuned settings of
 fold 1 (F = 3) and fold 5 (F = 10); logistic wd = 1. Motion filter: 90% of changed patches kept.
 
@@ -38,6 +42,8 @@ from cluster_soft_speed import med, sync
 C, K, BETA, TAU = N_CLASSES, 8, 2.0, 4.0
 SOFT_RUN = "outputs/cluster_index_soft_20261202_133034.json"
 EMPTY = (np.empty(0, np.int32), np.empty(0, np.float32))
+LOOKUP_LOOP = 20_000
+SIZES = (1000, 5000, 20000, 50000)
 
 
 def main():
@@ -107,6 +113,16 @@ def main():
 
     def q_time(fn, reps):
         return float(np.mean([med(lambda a=a, b=b: fn(a, b), reps) for a, b in ab]))
+
+    def q_loop(fn, n=LOOKUP_LOOP):  # ms per call, averaged over n back-to-back calls per query
+        per = []
+        for a, b in ab:
+            fn(a, b)
+            t = time.perf_counter_ns()
+            for _ in range(n):
+                fn(a, b)
+            per.append((time.perf_counter_ns() - t) / n / 1e6)
+        return float(np.mean(per))
 
     def order(s):
         return torch.argsort(s, descending=True).cpu().numpy()
@@ -188,7 +204,7 @@ def main():
         for n, fn in builders.items():
             add = med(fn, R) / N
             L[n] = fn()
-            record(n, add_ms_per_pair=add, query_ms=q_time(lambda a, b, l=L[n]: [x[:10].copy() for x in l.get(a * C + b, EMPTY)], 200),
+            record(n, add_ms_per_pair=add, query_ms=q_loop(lambda a, b, l=L[n]: [x[:10].copy() for x in l.get(a * C + b, EMPTY)]),
                    bytes_per_pair=8 * sum(len(v[0]) for v in L[n].values()) / N,
                    listed_share=float(np.mean([len(L[n].get(a * C + b, EMPTY)[0]) / N for a, b in ab])))
 
@@ -210,6 +226,31 @@ def main():
 
         record("D: hard cells 1024 + clustering rerank, nothing cached", query_ms=q_time(d_cold, 3))
         record("D: hard cells 1024 + clustering rerank, terms cached", query_ms=q_time(d_cached, R))
+
+        # ---- scaling: stored-term scans vs index lookups, databases resampled from the test pairs
+        rng, out["scaling"] = np.random.default_rng(0), []
+        for n_db in SIZES:
+            draw = rng.integers(0, N, n_db)
+            r = {"N": n_db}
+            for nm, (A, B, V) in cached.items():
+                d = torch.as_tensor(draw, device=A.device)
+                A2, B2, V2 = A[d], B[d], V[d]
+                r[nm + ", terms cached: query_ms"] = q_time(lambda a, b: order((A2[:, :, a] + B2[:, :, b] + V2).topk(K, 1).values.mean(1)), R)
+                r[nm + ", terms cached: MB"] = n_db * (39 if nm[0] == "c" else 38) * 1024 * 4 / 1e6
+                del A2, B2, V2
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            A, B, _ = cached["baseline scan"]
+            ix = TransitionIndex(C, k=K, top_m=10)
+            t = time.perf_counter()
+            for rr, j in enumerate(draw.tolist()):
+                ix.add(rr, A[j], B[j])
+            lists = {a * C + b: v for (a, b), v in ix.finalize().lists.items()}
+            r["index top_m=10: build_s"] = time.perf_counter() - t
+            r["index top_m=10: query_ms"] = q_loop(lambda a, b: [x[:10].copy() for x in lists.get(a * C + b, EMPTY)])
+            r["index top_m=10: MB"] = 8 * sum(len(v[0]) for v in lists.values()) / 1e6
+            out["scaling"].append(r)
+            print("scaling", {k: round(v, 5) for k, v in r.items()}, flush=True)
     for f in tmp.iterdir():
         f.unlink()
     tmp.rmdir()
