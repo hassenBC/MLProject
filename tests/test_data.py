@@ -20,7 +20,7 @@ def test_parse_transitions_dedups_and_skips_blank_lines():
 def _mask():
     lbl = np.zeros((64, 64, 3), dtype=np.uint8)
     lbl[..., 1] = lbl[..., 2] = 10  # herbaceous at both dates (ch1 = recent, ch2 = 2015)
-    lbl[:32, :, 0] = 255  # top half changed...
+    lbl[:32, :, 0] = 255  # top half changed
     lbl[:32, :, 1] = 1  # ...and is building now (1024 px)
     lbl[40:42, :2, 0] = 255  # tiny change of 4 px to water
     lbl[40:42, :2, 1] = 5

@@ -12,3 +12,14 @@ __pycache__/
 .ipynb_checkpoints/
 
 docs/
+
+# LaTeX build files
+report/*.aux
+report/*.log
+report/*.out
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+
+# local notes
+work/

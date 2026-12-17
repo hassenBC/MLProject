@@ -1,7 +1,4 @@
-"""Compute pooled pair descriptors from the dense embeddings once, so experiments run in seconds.
-
-Writes data/processed/features.npz with arrays keyed as in `features.pair_descriptor`
-(each [n_pairs, ...]) plus "ids", in the row order of pairs.json.
+"""Compute pooled pair descriptors from the dense embeddings once, so experiments run in seconds
 
 Usage: uv run python scripts/cache_features.py
 """

@@ -1,11 +1,4 @@
-"""Cache patch-level embeddings and labels for the patch classifiers.
-
-Writes (row order = pairs.json, patch order = row-major over the 32x32 grid):
-    data/processed/patch_emb.npy      float16 memmap [n_pairs, 2, 1024 patches, 1024 dims]
-                                      date 0 = 2015 (IMG15), date 1 = recent (IMG)
-    data/processed/patch_labels.npz   before [n, 1024] uint8   majority 2015 class (LBL15 ch2)
-                                      after  [n, 1024] uint8   majority recent class (LBL15 ch1)
-                                      change [n, 1024] float16 fraction of changed pixels (ch0)
+"""Cache patch-level embeddings and labels for the patch classifiers
 
 Usage: uv run python scripts/cache_patches.py
 """

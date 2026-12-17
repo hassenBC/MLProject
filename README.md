@@ -1,220 +1,75 @@
 # Change Retrieval in Bitemporal Aerial Imagery
 
-**Task.** Given a change such as `grass -> building`, find the image pairs (2015 vs recent) that
-contain it, out of 1000 aerial tiles. We rank the pairs; we don't need to say *where* the change is.
+Given a land-cover transition `a -> b` (2015 class -> current class), return the image pairs that
+contain it, out of 1,000 pairs of aerial tiles. The change does not need to be localised.
 
-**Constraint of this first deliverable.** Only simple (linear) classifiers on frozen DINO
-embeddings: no image decoding, no deep network training.
+The report is in `report/report.tex` (PDF: `report/report.pdf`).
 
-![Each idea adds to the last](figures/results_ladder.png)
+## Method
 
-**Main results**
-- **Splitting the question helps.** Asking "what disappeared?" and "what appeared?" separately beats
-  one classifier per change (0.234 -> 0.337 mAP), because rare changes borrow from common ones.
-- **Asking both questions on the same 3 m patch helps more** (0.337 -> 0.438).
-- **Most of that gain needs no extra labels.** Trained with the pair's change list alone, the
-  patch model reaches 0.421; per-pixel masks add only 0.02.
-- **Retrieval by lookup.** An inverted transition index preserves the ranking quality (0.439 mAP
-  with all transitions, 0.435 with 10 transitions per patch) and answers a query in about 0.001 ms,
-  independently of the database size, whereas scoring every pair takes 95 ms for 50,000 pairs.
+1. **Patch classifiers.** Two multinomial logistic regressions on frozen DINO patch embeddings
+   (1,024-d, one per 16 x 16 px patch): the *before* classifier predicts the 2015 class of a
+   patch, the *after* classifier its current class.
+2. **Scoring.** A patch scores `log p_B(a) + log p_A(b) + beta * log ||x_now - x_2015||`; a pair
+   scores the mean of its `k` best patches.
+3. **Transition index.** When a pair is added, every patch keeps its `m` best transitions and the
+   pair is inserted, with its score, into the sorted list of each of them. A query reads the top of
+   one list.
 
-## How it works
+## Main results (5-fold spatial cross-validation, 117 queries)
 
-DINO cuts each 512 x 512 photo into a 32 x 32 grid of patches (about 3 m each) and describes every
-patch with 1024 numbers. We train two logistic regressions on those numbers:
+| Model | mAP |
+|---|---|
+| Random | 0.040 |
+| Change magnitude | 0.068 |
+| One classifier per transition | 0.234 |
+| Pair-level from/to | 0.337 |
+| Best clustering variant (centroids, LDA space) | 0.440 |
+| **Logistic regression, patch level** | **0.460** |
 
-1. **Before head:** "what was this patch in 2015?" (one of the land-cover classes)
-2. **After head:** "what is this patch now?"
+- Logistic regression is significantly better than every clustering variant, in all five folds.
+- The index with `m = 10` keeps 97% of the relevant pairs and loses 0.002 mAP, with 0.48 KB per
+  pair. It answers a query in about 0.001 ms, against 117 ms for scoring all 50,000 pairs.
 
-For the query `a -> b`, every patch gets the score P(was a) x P(is b), and the pair gets the
-average of its best few patches.
+## Repository
 
-![How it works on one pair](figures/how_it_works.png)
+```
+src/change_retrieval/   data loading, evaluation, models
+  data.py               pairs, transitions, masks, embeddings
+  evaluation.py         spatial folds, AP / mAP, paired bootstrap
+  features.py, metrics.py   pooled pair features, ranking metrics
+  patches.py            patch store and patch-level logistic model (PatchFromTo)
+  clustering.py         shared-space clustering models
+  index.py              transition index
+  models.py, baselines.py   pair-level baselines
+scripts/                experiments used in the report (see below)
+  exploration/          preliminary explorations, not used in the report
+report/                 report source, figures and the scripts that draw them
+tests/                  unit tests
+```
 
-Each head alone lights up large areas: plenty of the photo was grass, and plenty of it is pervious
-now. Only the new path is **both**. Requiring the two answers on the same patch filters out each
-head's own mistakes, which is where most of the gain comes from.
+## Reproduce
 
-## From ranking to retrieval: the transition index
-
-The patch model above ranks the database by scoring every pair for each query, so the query cost
-grows linearly with the number of pairs. Since a query is a pair of classes (at most 19 x 18 = 342
-transitions), all scores can instead be computed once, when a pair is added, and stored in an
-inverted index.
-
-**Indexing.** Each pair is processed once:
-1. The two heads are applied to its 1024 patches. This gives, for every patch, the score of every
-   transition: `s_p(a -> b) = log P(was a) + log P(is b)`.
-2. Each patch is assigned to the `top_m` transitions with the highest score (`a != b`). The pair is
-   added to the list of every transition that at least one of its patches was assigned to. A pair
-   with several changes therefore appears in several lists.
-3. In each list, the pair is stored with its score for that transition (mean of its `k` best patch
-   scores), and the list is sorted by score.
-
-**Querying.** A query `a -> b` returns the first entries of the list of `(a, b)`. It requires no
-model evaluation and no pass over the database.
-
-The parameter `top_m` only determines which pairs are listed; it does not change their scores.
-With `top_m` covering all transitions, the index reproduces the ranking of the scan (maximum score
-difference below 3e-6).
-
-**Definitions.**
-- *top_m*: number of transitions each patch is assigned to, namely its `top_m` highest-scoring
-  ones. A small `top_m` gives short lists and little storage, but some pairs are not listed under
-  transitions they contain.
-- *All transitions*: every patch is assigned to all 342 transitions, so every pair appears in every
-  list. This version misses no pair and reproduces the scan exactly, at the highest storage cost.
-- *Relevant pairs*: for a query `a -> b`, the pairs that contain this transition according to the
-  dataset labels (`PROMPT15`).
-
-**Table 1. Retrieval quality and cost of the index** (5 spatial folds, 200 pairs per test fold).
-- *mAP*: mean average precision over the 117 queries.
-- *mAP (rare)*: mAP over the queries with 3-9 positive pairs.
-- *Recall*: share of the relevant pairs that appear in the list of their query.
-- *Storage*: memory needed per pair.
-- *Query time*: time to return the top 10 pairs.
-
-| method | mAP | mAP (rare) | recall | storage per pair | query time |
-|---|---|---|---|---|---|
-| scan (score every pair) | 0.439 | 0.417 | 100% | 152 KB | 0.597 ms |
-| index, all transitions | 0.439 | 0.417 | 100% | 2.7 KB | 0.0007 ms |
-| **index, top_m = 10** | **0.435** | **0.406** | **95%** | **0.47 KB** | **0.0007 ms** |
-| index, top_m = 5 | 0.428 | 0.392 | 88% | 0.32 KB | 0.0007 ms |
-| index, top_m = 3 | 0.419 | 0.383 | 81% | 0.24 KB | 0.0007 ms |
-| index, top_m = 1 | 0.347 | 0.276 | 58% | 0.14 KB | 0.0007 ms |
-
-Indexing costs about 2.4 ms per pair for the heads and 1-2 ms for the insertion, and is done once.
-
-**Scaling.** Query time (top-10 results, CPU) and storage were measured for databases of
-increasing size. As the dataset contains only 1,000 pairs, larger databases were obtained by
-sampling the real pairs with replacement (the 50,000-pair database contains each pair about 50
-times). Since query time and storage depend only on the number of pairs, these databases are used
-for timing only; retrieval quality is measured on the real pairs (Table 1).
-
-**Table 2. Query time and storage as the database grows** (top 10 results, CPU).
-
-| number of pairs | query time: scan | query time: index (top_m = 10) | storage: scan | storage: index (top_m = 10) |
-|---|---|---|---|---|
-| 1,000 | 2.1 ms | 0.0006 ms | 156 MB | 0.5 MB |
-| 5,000 | 11.4 ms | 0.0009 ms | 778 MB | 2.4 MB |
-| 20,000 | 48.9 ms | 0.0007 ms | 3,113 MB | 9.7 MB |
-| 50,000 | 94.7 ms | 0.0008 ms | 7,782 MB | 24 MB |
-
-*Scan*: at query time, the score of every pair is computed from its patches, then the pairs are
-sorted. *Index*: the scores are computed once, when a pair is added, and stored in lists sorted by
-score; at query time, the first 10 entries of the queried list are read.
-
-The query time of the scan grows linearly with the database size, while the query time of the
-index does not depend on it.
-
-## What the results show
-
-![Gain by query frequency](figures/results_by_frequency.png)
-
-**Rare changes gain the most** (0.18 -> 0.42). With 3 to 9 examples, a dedicated classifier has
-almost nothing to learn from, while the shared heads learn "was grass" from every change that
-starts at grass.
-
-**It's not a few lucky queries.** Each dot is one of the 117 queries. Dots above the diagonal
-improved with the patch model: 89 of 117.
-
-<p align="center"><img src="figures/per_query.png" width="400" alt="Per-query AP, pair level vs patch level"></p>
-
-**Wrong answers are mostly near misses.** When a wrong pair makes the top 10, it usually has the
-right "before" or "after" class: the model confused conifers with broadleaf trees, or fields with
-grassland. A random wrong pair has neither 74% of the time.
-
-![Near misses](figures/near_misses.png)
-
-<details>
-<summary><b>All numbers</b> (mAP, 5 spatial folds)</summary>
-
-| method | all | common | medium | rare |
-|---|---|---|---|---|
-| random | 0.040 | 0.069 | 0.035 | 0.030 |
-| change magnitude (no learning) | 0.068 | 0.078 | 0.065 | 0.066 |
-| one classifier per change | 0.234 +- 0.020 | 0.287 | 0.245 | 0.182 |
-| from / to, pair level | 0.337 +- 0.014 | 0.380 | 0.342 | 0.301 |
-| back-off (per-change correction on top of from/to) | 0.337 +- 0.018 | 0.382 | 0.345 | 0.294 |
-| patch from / to, pair labels only | 0.421 +- 0.016 | 0.461 | 0.427 | 0.385 |
-| **patch from / to, per-pixel labels** | **0.438 +- 0.018** | **0.469** | **0.440** | **0.417** |
-| *ablation:* plain image averages instead of change-weighted | 0.153 | 0.133 | 0.142 | 0.184 |
-| *ablation:* "after" head only / "before" head only | 0.196 / 0.129 | | | |
-| *analysis:* pair level with all cross-talk pairs removed | 0.352 | 0.405 | 0.358 | 0.307 |
-| *ceiling:* pair-level from/to with perfect heads | 0.650 | 0.599 | 0.601 | 0.761 |
-| *ceiling:* patch from/to with perfect heads | 1.000 | 0.999 | 1.000 | 1.000 |
-| chance (expected AP of a random ranking) | 0.043 | 0.066 | 0.041 | 0.031 |
-
-Paired bootstrap over queries (95% CI): from/to vs one-per-change +0.111 [+0.087, +0.137];
-patch (per-pixel) vs pair-level from/to +0.109 [+0.085, +0.134]; patch (pair labels) +0.089
-[+0.067, +0.112]; per-pixel vs pair labels +0.020 [+0.003, +0.039].
-</details>
-
-<details>
-<summary><b>How we evaluate</b></summary>
-
-- **Query** = a transition `before -> after`. The 117 transitions with at least 3 pairs, grouped
-  as common (30+ pairs), medium (10-29) and rare (3-9).
-- **Metric:** mAP (mean average precision): for each query, how high the correct pairs are ranked,
-  averaged over queries. Also P@10 and R@10 in `outputs/cv_*.json`.
-- **Spatial 5-fold cross-validation:** tiles within 5 km of each other always land in the same fold,
-  since neighbouring tiles look alike and would leak.
-- **Tuning** (weight decay, number of pooled patches) on an inner split of the training folds only.
-- **Caveat:** a held-out fold has a median of 3 correct pairs per query, so rare-query numbers are
-  noisy.
-- **Robustness checks** from adversarial reviews: same ranking of methods with 30 km groups, other
-  fold seeds, and labels rebuilt at any pixel threshold. Ranking "busy" pairs first scores only
-  0.06-0.09.
-</details>
-
-<details>
-<summary><b>Data notes</b></summary>
-
-- 1000 pairs, 512 x 512 px. 2015 image is RGB; the recent one adds NIR and elevation.
-- `LBL15` masks: channel 0 = changed, channel 1 = class in the **recent** image, channel 2 = class
-  in **2015**. (Checked: where labels say vegetation became sealed, the recent photo is the green one
-  in 99% of pairs.) Transitions are stored as `(before, after) = (cat2, cat1)`.
-- 151 distinct transitions, long-tailed. Listed transitions cover at least 524 px, so the lists
-  look like "changes above a minimum area".
-- Embeddings: DINO-like ViT, `[1024, 32, 32]` per image (16 px patches).
-
-Open questions for the supervisor: confirm the channel order; the exact area threshold; which
-DINO model produced the embeddings.
-</details>
-
-## Run it
+The images, masks and DINO embeddings, provided by the ECEO lab, are on Zenodo ([doi:10.5281/zenodo.25311693](https://doi.org/10.5281/zenodo.25311693)).
+Run from the repository root:
 
 ```bash
-uv sync                                    # Python env with CUDA torch
-uv run python scripts/prepare_data.py      # unzip data/, write data/processed/
-uv run python scripts/cache_features.py    # pooled pair features
-uv run python scripts/cache_patches.py     # patch embeddings (4.2 GB memmap) + patch labels
-uv run python scripts/run_cv.py            # pair-level methods, ~20 min on GPU
-uv run python scripts/run_cv.py --methods factorized_from_to patch_from_to patch_mil   # ~80 min
-uv run python scripts/run_index.py         # transition index vs scan, 5 folds, ~40 min on CPU
-uv run python scripts/scale_index.py       # query time and storage vs database size, ~8 min
-uv run python scripts/qualitative.py       # top-5 retrieval figures -> outputs/figures/
-uv run python scripts/make_figures.py      # README figures -> figures/
+uv run python scripts/download_data.py      # data/
+uv run python scripts/prepare_data.py       # data/processed/
+uv run python scripts/cache_features.py     # pooled pair features (baselines)
+uv run python scripts/cache_patches.py      # patch embeddings and labels
+uv run python scripts/run_cv.py --methods random change_magnitude per_transition_probe factorized_from_to  # baselines (Fig. 3)
+uv run python scripts/run_index.py --method patch_move --tag cv5_move        # main model and index (Table II, Fig. 6)
+uv run python scripts/run_index.py --method patch_from_to --tag cv5_base     # same, without the movement term
+uv run python scripts/run_clustering.py --methods cluster_lda_proto cluster_lda_kmeans cluster_lda_gmm \
+    cluster_kmeans cluster_proto cluster_pca18_proto                         # clustering (Fig. 5)
+uv run python scripts/cluster_accuracy.py   # nearest-centroid accuracy, raw vs LDA
+uv run python scripts/scale_index.py --move-beta 3                           # costs vs database size (Fig. 7, Table III)
+uv run python scripts/error_breakdown.py outputs/index_<timestamp>_cv5_move.json  # errors (Fig. 4)
+uv run python report/make_example_figure.py # Fig. 2
+uv run python report/make_figures.py        # Figs. 3-7 from outputs/
 uv run pytest
 ```
 
-Data zips (not versioned) go in `data/fsc180/FSC180_retrieval.zip` and `data/cafedino/CAFEDINO.zip`.
-
-```
-src/change_retrieval/
-  data.py        paths, classes, label parsing, embedding loading
-  features.py    change-weighted pooling of patch embeddings
-  models.py      GPU logistic regression; pair-level rankers
-  patches.py     patch-level heads (per-pixel and pair labels), patch ceiling
-  index.py       inverted transition index (offline insertion, lookup queries)
-  evaluation.py  spatial folds, metrics per fold, chance AP, bootstrap
-  metrics.py     AP, AP with unlisted pairs counted as missed, P@k, R@k
-scripts/         prepare_data, cache_*, run_cv, run_index, scale_index, screen, qualitative, make_figures
-figures/         README figures
-```
-
-## Next
-
-- Check whether the labels are consistent for the look-alike classes behind most errors.
-- Widen the weight-decay search for the pair-labels-only model (it always picked the largest value).
-- Try other ways of pooling patch scores into a pair score.
+Results are written to `outputs/`; the figure scripts point to the result files used in the report.
+Times were measured on one CPU (Intel Core Ultra 7 255H, 32 GB RAM).

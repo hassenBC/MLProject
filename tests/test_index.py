@@ -63,7 +63,7 @@ def test_diag_vote_drops_unchanged_patches():
     idx = _build({0: (lb, la)}, c, k=2, top_m=1, diag_competes=True)
     assert idx.n_entries() == 0
     idx = _build({0: (lb, la)}, c, k=2, top_m=1, diag_competes=False)
-    assert idx.n_entries() > 0  # without the diagonal vote the unchanged patches are forced into a list
+    assert idx.n_entries() > 0
 
 
 def test_score_matrix_marks_absent_pairs():
@@ -79,6 +79,6 @@ def test_ap_listed_counts_unlisted_relevant_as_missed():
     scores = np.array([3.0, 2.0, 1.0, 0.0])
     rel = np.array([True, False, True, True])
     assert abs(average_precision_listed(scores, rel, np.ones(4, bool)) - average_precision(scores, rel)) < 1e-12
-    # only the first two listed: one relevant found at rank 1 out of three relevant
+    # two listed items, one of three relevant at rank 1
     assert abs(average_precision_listed(scores, rel, np.array([True, True, False, False])) - 1 / 3) < 1e-12
     assert average_precision_listed(scores, rel, np.zeros(4, bool)) == 0.0

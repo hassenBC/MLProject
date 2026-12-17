@@ -1,4 +1,4 @@
-"""Reference rankers. Each `.fit(X, Y)` on train pairs, `.score(X)` -> [n_pairs, n_queries]."""
+"""Baseline rankers"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from sklearn.preprocessing import StandardScaler
 
 
 class RandomRanker:
-    """Lower bound: random scores."""
+    """Lower bound: random scores"""
 
     def __init__(self, seed: int = 0):
         self.rng = np.random.default_rng(seed)
@@ -22,10 +22,7 @@ class RandomRanker:
 
 
 class ChangeMagnitudeRanker:
-    """Class-agnostic: ranks pairs by how much they changed, the same ranking for every query.
-
-    Shows how much of the task is just "find pairs that changed at all".
-    """
+    """Ranks pairs by their amount of change, the same ranking for every query"""
 
     def __init__(self, column: int = 0):
         self.column = column  # which change statistic to rank by
@@ -40,7 +37,7 @@ class ChangeMagnitudeRanker:
 
 
 class LinearProbeRanker:
-    """Supervised: one logistic regression per query transition on pooled pair features."""
+    """Supervised: one logistic regression per query transition on pooled pair features"""
 
     def __init__(self, C: float = 1.0):
         self.C = C

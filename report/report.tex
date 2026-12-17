@@ -1,0 +1,449 @@
+\documentclass[10pt,conference,compsocconf]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\ttr}{\ensuremath{a\!\to\!b}}
+
+\begin{document}
+
+\title{From Ranking to Retrieval: Indexing Land-Cover Transitions in Bitemporal Aerial Imagery}
+
+\author{
+  \IEEEauthorblockN{Hassen Ben Chaabane, Youssef Ben Lassoued and Meriem Laataoui}
+  \IEEEauthorblockA{EPFL, CS-433 Machine Learning, Project 2. Host lab: ECEO}
+}
+
+\maketitle
+
+\noindent{\small\bfseries\textit{Abstract:} Semantic change detection in remote sensing classifies every
+pixel of an image pair, which is expensive to run over large areas. Many applications, however, do not need
+to localise the change; they only need to find the images in which it occurs. We address this task as change
+retrieval: given a land-cover transition, such as grass to building, the system returns the pairs of
+bitemporal aerial images that contain it. When a pair is added to the database, the land-cover class of
+each of its patches before and after the change is predicted from frozen DINO embeddings, and the pair is
+scored for every transition. These scores are stored in an inverted index with one sorted list per
+transition, so that a query only reads the list of its transition. We compare two models for the patch prediction: two logistic regression classifiers, one per
+date, and a clustering of both dates in a shared embedding space. Under spatial cross-validation, the
+logistic classifiers achieve a mean average precision of 0.460, against at most 0.440 for clustering.
+The index answers a query in about 0.001\,ms regardless of the database size, and retains 97\% of the
+relevant pairs with 0.48\,KB of storage per pair.\par}
+\medskip
+
+% ---------------------------------------------------------------------------------------------
+\section{Introduction}
+
+Semantic change detection in remote sensing predicts, for every pixel of two images of the same place,
+whether a change occurred and its type. In many applications, however, the goal is not to localise changes
+but to quickly find the image pairs that contain a particular type of change.
+
+This project explores this alternative perspective, \emph{change retrieval}: rather than applying a dense
+model to every pair and filtering the relevant changes afterwards, it directly returns the pairs that show a
+given change. A query is a transition \ttr{} between two land-cover classes, for example grass to building,
+and the answer is a ranked list of image pairs.
+
+In our approach, each pair is scored for every transition from patch-level predictions of the land-cover
+class before and after the change, made from frozen DINO embeddings, without producing a change map. We
+compare two models for these predictions: two logistic regressions, one per date, and a clustering of both
+dates in a shared space. The scores are computed once, when a pair is added, and stored in an inverted index
+with one sorted list per transition, so that a query reads a single list. We evaluate the retrieval quality
+with spatial cross-validation, together with the latency and storage of building and querying the index.
+
+% ---------------------------------------------------------------------------------------------
+\section{Data}
+\label{sec:data}
+
+\textbf{Source:} The host lab provided 1{,}000 pairs of co-registered aerial tiles
+of $512\times512$ pixels at 0.2\,m per pixel, covering about $102\times102$\,m each; one pair is one
+observation. The 2015 image is RGB and the recent image adds near-infrared and elevation. Each pair comes
+with a per-pixel mask giving the land-cover class in 2015, the current class and whether the pixel changed,
+over the 19 classes of the FLAIR nomenclature~\cite{flair}, and with the list of transitions it contains.
+For each image, the lab also provided frozen DINO-type~\cite{dino} embeddings: one vector of 1{,}024 values
+per patch of $16\times16$ pixels, about 3.2\,m, which gives a $32\times32$ grid per image. Our models use
+only these embeddings as input. Because the two images were acquired years apart, under different conditions,
+the embeddings of the two dates differ systematically: a linear classifier identifies the date of an
+\emph{unchanged} patch with an accuracy of 0.80, against 0.50 if the dates were indistinguishable.
+
+\begin{table}[!ht]
+\caption{Dataset statistics.}
+\label{tab:data}
+\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lr}
+\toprule
+\multicolumn{2}{l}{\textbf{Image pairs}}\\
+Number of pairs & 1{,}000\\
+Different transitions in the labels & 151\\
+Transitions per pair, median & 2\\
+Share of all patches that changed & 19.9\%\\
+Share of pairs with no changed patch & 5.1\%\\
+Pairs listing no transition & 63\\
+\midrule
+\multicolumn{2}{l}{\textbf{Queries}}\\
+Transitions found in at least 3 pairs & 117\\
+\quad common: found in 30 pairs or more & 19\\
+\quad medium: found in 10 to 29 pairs & 52\\
+\quad rare: found in 3 to 9 pairs & 46\\
+Pairs containing a query in a test fold, median & 2\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Imbalance:} The data are imbalanced at two levels. Within an image, only 19.9\% of the patches
+changed. Across pairs, transitions are long-tailed: most are found in only a few pairs, which limits both
+their training examples and the reliability of their evaluation. We therefore evaluate the 117 transitions
+found in at least 3 pairs, grouped in Table~\ref{tab:data} as common, medium and rare.
+
+\textbf{Preprocessing:} Since the masks are per pixel and the embeddings per patch, each patch is labelled
+with the majority class of its pixels at each date, and marked as \emph{changed} if at least half of its
+pixels changed. The embeddings are standardised with statistics computed on the training patches only,
+which gives all dimensions the same weight under the L2 penalty and prevents leakage from the test fold. All
+pairs are kept: the 63 pairs without any transition act as negatives for every query, as unchanged tiles
+would in a real archive.
+
+\textbf{Split:} Nearby tiles are visually similar, so a random split would overestimate
+performance~\cite{roberts}. We therefore use a spatial 5-fold cross-validation: tiles closer than 5\,km,
+according to their GeoTIFF coordinates, are grouped by single linkage into 391 groups, which are assigned
+to 5 folds of about 200 pairs. Each fold serves once as the test set.
+
+% ---------------------------------------------------------------------------------------------
+\section{Method}
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, text width=2.15cm, minimum height=0.95cm, inner sep=2pt},
+  head/.style={box, fill=blue!10},
+  arr/.style={-{Stealth[length=1.6mm]}, thick},
+  lane/.style={draw, dashed, rounded corners=4pt, inner sep=4pt},
+  title/.style={font=\scriptsize\bfseries, anchor=south west, inner sep=1pt}
+]
+% ---- training
+\node[box] (t1) {Training pairs:\\ patch embeddings\\ and masks};
+\node[box, right=0.42cm of t1] (t2) {Patch labels:\\ majority class,\\ 2015 and now};
+\node[head, right=0.42cm of t2] (t3) {Before and after\\ classifiers, logistic\\ regressions};
+\draw[arr] (t1) -- (t2); \draw[arr] (t2) -- (t3);
+% ---- indexing
+\node[head, below=1.05cm of t1] (i1) {New pair: apply\\ both classifiers\\ to each patch};
+\node[box, right=0.42cm of i1] (i2) {Score each patch\\ for all 342\\ transitions};
+\node[box, right=0.42cm of i2] (i3) {Keep its $m$ best;\\ add the pair to\\ those sorted lists};
+\draw[arr] (i1) -- (i2); \draw[arr] (i2) -- (i3);
+% ---- query
+\node[box, below=1.05cm of i1, fill=gray!10] (q1) {Query $a\!\to\!b$};
+\node[box, right=0.42cm of q1] (q2) {Read the list\\ $L(a,b)$};
+\node[box, right=0.42cm of q2, fill=gray!10] (q3) {Return the\\ first $r$ pairs};
+\draw[arr] (q1) -- (q2); \draw[arr] (q2) -- (q3);
+% ---- lanes
+\begin{scope}[on background layer]
+\node[lane, fit=(t1)(t3)] (L1) {};
+\node[lane, fit=(i1)(i3)] (L2) {};
+\node[lane, fit=(q1)(q3)] (L3) {};
+\end{scope}
+\node[title] at (L1.north west) {1. Training: offline, once};
+\node[title] at (L2.north west) {2. Indexing: offline, once per pair};
+\node[title] at (L3.north west) {3. Query: online, no model call};
+\draw[arr, gray, very thick] (t3.south) -- node[right, font=\scriptsize, text=black] {trained classifiers} (t3.south |- L2.north);
+\draw[arr, gray, very thick] (i3.south) -- node[right, font=\scriptsize, text=black] {sorted lists} (i3.south |- L3.north);
+\end{tikzpicture}
+\caption{Overview of the method. The patch classifiers are trained once; each new pair is scored once
+and added to the sorted lists of its likely transitions; a query reads the top of one list.}
+\label{fig:workflow}
+\end{figure}
+
+
+
+
+\subsection{Baselines}
+Four baselines score each pair as a whole. The first is a random ranking. The second, \emph{change
+magnitude}, ranks the pairs by the mean cosine distance between the embeddings of each patch at the two
+dates, regardless of the query. The last two are logistic regressions on the average patch embedding of
+each pair, weighted towards changed patches: \emph{one classifier per transition}, binary, and a
+\emph{pair-level from/to} model, two classifiers shared by all queries that predict the classes that
+disappear and appear, whose probabilities for $a$ and $b$ are multiplied.
+
+\subsection{Patch-level scoring}
+In the pipeline of Fig.~\ref{fig:workflow}, both models output, for each patch $p$, a probability over the
+19 classes at each date, $p_B(c\mid x^{15}_p)$ and $p_A(c\mid x^{\mathrm{now}}_p)$, where $x^{15}_p$ and
+$x^{\mathrm{now}}_p$ are its standardised embeddings. A query \ttr{} is scored per patch, then per pair:
+\begin{align}
+  s_p(a\!\to\!b) &= \log p_B(a\mid x^{15}_p) + \log p_A(b\mid x^{\mathrm{now}}_p) \nonumber\\
+                 &\quad + \beta\log\lVert x^{\mathrm{now}}_p - x^{15}_p\rVert,\\
+  S(a\!\to\!b)   &= \tfrac{1}{k}\textstyle\sum_{p\in \mathrm{top}_k} s_p(a\!\to\!b),
+\end{align}
+where $\mathrm{top}_k$ is the set of the $k$ highest-scoring patches. A patch scores high only if it is
+likely to be $a$ in 2015 and $b$ now (Fig.~\ref{fig:example}). The last term, weighted by $\beta$, lowers
+the score of patches whose embedding barely changed, which removes false changes caused by a
+misclassification at one date; for clustering, the distance is computed in the shared space. Since the
+models predict classes rather than transitions, a rare transition \ttr{} is learned from all patches of
+classes $a$ and $b$, not only from its own few examples, and any of the 342 transitions can be queried, even
+one absent from training. Averaging only over the $k$ highest-scoring patches prevents a small change from
+being diluted by the rest of the image.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_example.png}
+\caption{One held-out pair, query herbaceous vegetation $\to$ pervious surface. (a, b) The two images.
+(c, d) Probability that each patch was herbaceous in 2015 and is pervious now; each is high over large
+areas. (e) Their product, high only on the new path. Green: true change, not used by the model.}
+\label{fig:example}
+\end{figure}
+
+\subsection{Clustering in a shared space}
+The patch embeddings of both dates are projected into one space, raw or reduced by PCA or LDA, and
+partitioned into regions by one of three methods: one centroid per class, k-means with 128 clusters, or a
+Gaussian mixture with 64 components. Each centroid represents its class; each cluster or component
+carries the class distribution of its training patches. A patch is assigned to the regions by a softmax
+over negative squared distances, or log-densities for the mixture, with a temperature fitted on the
+training patches; $p_B$ and $p_A$ are the resulting mixtures of class distributions.
+
+\subsection{Logistic regression}
+\label{sec:logreg}
+Instead of one shared space, we train one classifier per date. The \emph{before classifier} is a multinomial
+logistic regression that predicts the 2015 class from $x^{15}_p$; the \emph{after classifier} predicts the current
+class from $x^{\mathrm{now}}_p$. Each classifier minimises the cross-entropy plus an L2 penalty
+$\lambda\,\frac{1}{C}\sum_{c}\lVert w_c\rVert^2$, fitted with L-BFGS~\cite{lbfgs} for at most 300
+iterations. The training set contains, from every pair, up to 192 changed patches and 64 unchanged
+ones, so that changed patches, only a fifth of all patches, are well represented.
+
+\textbf{Expected difference:} Logistic regression is trained to separate the classes, whereas clustering
+relies on Euclidean distances that weigh all embedding dimensions equally, including those unrelated to the
+class. Since each classifier sees a single date, it is unaffected by the systematic difference
+between the embeddings of the two dates, described in Section~\ref{sec:data}, which a shared space must first remove. We therefore expect
+logistic regression to perform better.
+
+\subsection{Transition index}
+Since the set of possible queries is small and fixed, 342 transitions, the answers are computed in advance
+and stored in an inverted index~\cite{zobel} with one list per transition.
+
+\textbf{Indexing:} When a pair is added,
+\begin{enumerate}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}
+  \item the patch model scores every patch for all 342 transitions;
+  \item each patch keeps its $m$ highest-scoring transitions with $a\neq b$;
+  \item the pair is inserted, with its score $S(a\!\to\!b)$, into the sorted list of every transition kept by
+        at least one of its patches.
+\end{enumerate}
+Each entry stores a pair identifier and a score, 4 bytes each.
+
+\textbf{Querying:} A query \ttr{} returns the first $r$ entries of the list $L(a,b)$.
+
+% ---------------------------------------------------------------------------------------------
+\section{Experimental setup}
+
+\textbf{Hyper-parameters:} $\lambda\in\{0.1,\dots,1000\}$, $k\in\{4,\dots,32\}$ and $\beta\in\{0,\dots,8\}$
+are selected by mAP on one of four spatial inner folds of the training pairs, the model being fitted on the
+other three.
+
+\textbf{Queries and metrics:} A pair is relevant to a query if its labels contain the transition. We
+report the mean average precision~\cite{sklearn}, mAP, over the 117 queries and, for the index, the recall:
+the share of relevant pairs present in the list. Two methods are compared by the mean
+difference of their AP over the queries, with a 95\% bootstrap confidence interval over 10{,}000
+resamplings of the queries; the difference is significant when this interval excludes zero. As AP is
+averaged per query rather than per fold, this difference can deviate slightly from the difference of mAPs.
+
+\textbf{Timing:} Times are measured on one CPU, an Intel Core Ultra 7 255H with 32\,GB of RAM, as the
+median of repeated runs. Query time is the time to return the top 10 pairs.
+
+% ---------------------------------------------------------------------------------------------
+\section{Results}
+
+\subsection{Ranking quality}
+\label{sec:ranking}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_ladder.pdf}
+\caption{mAP of each method over the 117 queries and the 5 spatial folds.}
+\label{fig:ladder}
+\end{figure}
+
+In Fig.~\ref{fig:ladder}, change magnitude, 0.068, is close to random, 0.040: the amount of change does
+not indicate its type, which must therefore be predicted. Predicting the class before and the class after,
+rather than each transition, raises mAP by 0.111, 95\% CI $[0.087, 0.137]$. Rare transitions thus benefit from
+the examples of frequent transitions that share their classes. Scoring both classes on the same patch, rather than on the whole pair, raises it by a further 0.109,
+95\% CI $[0.085, 0.134]$, before the movement term. A pair-level model cannot verify that
+$a$ and $b$ occupy the same location, which bounds its mAP at 0.650 even with perfect classifiers. The movement term adds 0.021, 95\% CI $[0.007, 0.036]$, by
+discarding patches whose embedding barely changed. With the movement term in both models, logistic regression
+outperforms the best clustering variant by 0.021, 95\% CI $[0.007, 0.035]$ (Section~\ref{sec:clustering}).
+
+The remaining errors are mostly near misses (Fig.~\ref{fig:errors}): 71\% of the wrong pairs in the top 10
+contain a change from the queried 2015 class or to the queried current class, against 27\% for a random
+wrong pair. Typical confusions are between coniferous and deciduous forest, or between agricultural land
+and herbaceous vegetation, which look alike from above.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_errors.pdf}
+\caption{Classes shared with the query by the wrong pairs in the top 10 and by a random wrong pair, over all
+queries and folds. A pair shares a class if one of its changes starts from the queried 2015 class or ends
+in the queried current class.}
+\label{fig:errors}
+\end{figure}
+
+\subsection{Logistic regression vs clustering}
+\label{sec:clustering}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_clustering.pdf}
+\caption{Difference in mAP between each clustering variant and logistic regression, all with the movement
+term, with 95\% bootstrap confidence intervals.}
+\label{fig:clustering}
+\end{figure}
+
+Fig.~\ref{fig:clustering} compares the two models under the same conditions. Every clustering variant is
+significantly worse than logistic regression, in all five folds; the best, one centroid per class in the LDA
+space, reaches 0.440, 0.021 below. Clustering in the raw space is weaker, 0.401 to 0.425. LDA does not help
+by reducing the dimension, since PCA with the same 18 dimensions reaches only 0.388, but by separating the
+classes, as it uses the labels: the nearest centroid gives the correct class for 72\% of the patches in the
+LDA space, against 64\% in the raw space. This supports the expected difference of
+Section~\ref{sec:logreg}: a space not trained to separate the classes remains less discriminative than a
+classifier trained on each date.
+
+\subsection{Index quality}
+
+\begin{table}[!ht]
+\caption{Index for several values of $m$, compared with the scan, which scores every pair at query time
+with the same model. mAP over all and rare queries; recall: share of relevant pairs present in the list;
+storage per pair; query time for the top 10 of a test fold of about 200 pairs.}
+\label{tab:index}
+\centering\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Method & mAP & Rare & Recall & Storage & Query\\
+\midrule
+Scan & 0.460 & 0.441 & 100\% & 156\,KB & 0.61\,ms\\
+Index, all transitions & 0.460 & 0.441 & 100\% & 2.7\,KB & 0.0006\,ms\\
+\textbf{Index, $m=10$} & \textbf{0.458} & \textbf{0.437} & \textbf{97\%} & \textbf{0.48\,KB} & \textbf{0.0006\,ms}\\
+Index, $m=5$ & 0.454 & 0.428 & 90\% & 0.33\,KB & 0.0006\,ms\\
+Index, $m=3$ & 0.450 & 0.425 & 85\% & 0.26\,KB & 0.0006\,ms\\
+Index, $m=1$ & 0.403 & 0.363 & 65\% & 0.15\,KB & 0.0006\,ms\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_tradeoff.pdf}
+\caption{Trade-off between storage and quality of the index: mAP and recall against storage per pair, for
+$m\in\{1,2,3,5,10,\text{all}\}$. Dashed: scan.}
+\label{fig:tradeoff}
+\end{figure}
+
+Table~\ref{tab:index} compares the index with the scan. With all transitions, the index returns
+exactly the ranking of the scan. Keeping only the $m$ best transitions per patch leaves the scores unchanged
+but removes some pairs from the lists; recall measures how many relevant pairs remain. Fig.~\ref{fig:tradeoff}
+shows the resulting trade-off between storage and quality. mAP stays within 0.01 of the scan down to $m=3$,
+whereas recall falls faster, from 97\% at $m=10$ to 85\% at $m=3$; both drop sharply at $m=1$. We retain
+$m=10$, where the curves flatten: it keeps 97\% of the relevant pairs, 93\% for rare queries, and loses 0.002
+mAP. Each pair then appears in only 61 of the 342 lists on average, since neighbouring patches keep largely
+the same transitions. Storage is 0.48\,KB per pair, 6 times less than the full index and 325 times less than
+the scan, which must store the patch probabilities of every pair.
+
+\subsection{Query and building costs}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_scaling.pdf}
+\caption{Query time, left, and storage, right, of the scan and of the index with $m=10$ as the database
+grows, on logarithmic scales. Databases above 1{,}000 pairs resample the real pairs and are used for timing
+only.}
+\label{fig:scaling}
+\end{figure}
+
+\textbf{Querying:} Fig.~\ref{fig:scaling} compares the scan and the index as the database grows. The query
+time of the scan grows linearly, from 2.6\,ms for 1{,}000 pairs to 117\,ms for 50{,}000, whereas that of the
+index remains about 0.001\,ms, since a query only reads the top of one list. Both storages grow linearly, but
+the index needs 0.48\,KB per pair against 156\,KB for the patch probabilities kept by the scan, that is
+24\,MB instead of 8.0\,GB for 50{,}000 pairs.
+
+\begin{table}[!ht]
+\caption{Time to build the index with $m=10$ for the first time, from per-pair costs measured on the CPU.}
+\label{tab:cost}
+\centering\footnotesize
+\begin{tabular}{rccc}
+\toprule
+Pairs & Classifiers & Insertion & Total\\
+\midrule
+1{,}000 & 2.4\,s & 2.4\,s & 4.8\,s\\
+50{,}000 & 2.0\,min & 2.0\,min & 4.0\,min\\
+1{,}000{,}000, extrapolated & 40\,min & 40\,min & 80\,min\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Building:} Training the classifiers, including the selection of $\lambda$, $k$ and $\beta$, takes
+about 10 minutes per fold. Building the index for the first time then requires applying the classifiers to every pair
+and inserting it into its lists, 2.4\,ms each per pair. The time therefore grows linearly with the database,
+Table~\ref{tab:cost}: 4 minutes for 50{,}000 pairs and about 80 minutes for a million. This cost is paid
+once; a pair added later costs 4.8\,ms and requires no rebuild. Since pairs are processed independently,
+larger archives could be indexed in parallel, which we leave for future work.
+
+% ---------------------------------------------------------------------------------------------
+\section{Discussion and limitations}
+
+The index precomputes the scores of the model without altering them: with $m=10$, it loses only 0.002 mAP.
+Retrieval quality is therefore determined by the patch classifiers, whose remaining errors are mostly
+confusions between similar classes (Fig.~\ref{fig:errors}). Improving them, for instance with embeddings
+that better separate these classes, is the main lever for better retrieval.
+
+Two limitations qualify these results. First, the vocabulary is closed: any transition between the 19
+classes can be queried, even one never observed, but a new class requires retraining the classifiers and
+rebuilding the index. Second, databases larger than 1{,}000 pairs were obtained by resampling the real pairs:
+they validate the costs, but not the retrieval quality on a larger archive.
+
+\section{Conclusion}
+
+Two logistic classifiers on frozen DINO embeddings, combined on the same patch with a movement term, rank
+image pairs by land-cover transition with an mAP of 0.460, above clustering in a shared space. An inverted
+index, filled when a pair is added, answers queries in constant time with 0.48\,KB per pair and 0.002 mAP
+loss.
+
+% ---------------------------------------------------------------------------------------------
+\onecolumn
+\section*{Ethical risks}
+
+\textbf{Risk:} A change-retrieval system could be used by authorities or companies to search large areas for
+specific changes, for example new buildings, and to act on the results, such as checking for unauthorised
+construction. Such uses already exist: the French tax administration detects undeclared swimming pools
+from aerial images with machine learning~\cite{dgfip}. The stakeholders are the landowners and residents,
+whose property can be flagged, and the agencies that would rely on the system. The main negative impact is
+a wrong decision based on a false positive.
+
+\textbf{Evaluation:} With an mAP of 0.46, a large share of the top results do not contain the queried
+change. The error analysis of Section~\ref{sec:ranking} shows that most of these false positives contain a
+change involving one of the two queried classes (Fig.~\ref{fig:errors}), and that they are more frequent
+for rare transitions (Table~\ref{tab:index}). We consider the severity moderate, since a false positive
+could lead to an unjustified inspection, and the likelihood low for this research prototype, but higher if
+the system were deployed. Regarding privacy, the images, at 0.2\,m per pixel, show buildings and vehicles
+but no identifiable faces, and the system returns image pairs, not information about people.
+
+\textbf{Mitigation:} We present the system as a ranking tool for human inspection, never as a decision tool,
+and report recall and the quality on rare queries so that users know how often relevant pairs are missed or
+wrongly ranked. We could not control downstream use; a deployment would require human verification of every
+retrieved pair before any action.
+
+% ---------------------------------------------------------------------------------------------
+\begin{thebibliography}{9}
+\bibitem{flair} A.~Garioud \emph{et al.}, ``FLAIR: French land cover from aerospace imagery,'' \emph{arXiv:2211.12979}, 2022.
+\bibitem{dino} M.~Caron \emph{et al.}, ``Emerging properties in self-supervised vision transformers,'' in \emph{Proc.\ ICCV}, 2021.
+\bibitem{zobel} J.~Zobel and A.~Moffat, ``Inverted files for text search engines,'' \emph{ACM Computing Surveys}, vol.~38, no.~2, 2006.
+\bibitem{roberts} D.~R.~Roberts \emph{et al.}, ``Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic structure,'' \emph{Ecography}, vol.~40, pp.~913--929, 2017.
+\bibitem{lbfgs} D.~C.~Liu and J.~Nocedal, ``On the limited memory BFGS method for large scale optimization,'' \emph{Mathematical Programming}, vol.~45, pp.~503--528, 1989.
+\bibitem{sklearn} F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{JMLR}, vol.~12, pp.~2825--2830, 2011.
+\bibitem{dgfip} Direction générale des Finances publiques, ``Foncier innovant'': détection des piscines non déclarées à partir d'images aériennes, 2022.
+\end{thebibliography}
+
+\appendix
+\section*{Use of AI tools}
+We used AI as an assistant to improve the writing quality of this report. The authors checked all the text and
+take full responsibility for its content.
+
+\end{document}

@@ -1,14 +1,4 @@
-"""Cross-validated evaluation of change-retrieval rankers.
-
-Protocol
-- Database: the pairs of one held-out fold. Query: a transition. Relevant: the pair contains it.
-- Folds are spatial: tiles within `link_m` metres (single linkage) share a group and always land
-  in the same fold, so neighbouring tiles cannot leak between train and test.
-- The query set is fixed globally (transitions with >= `min_total` positives in the whole
-  dataset) and split into frequency buckets. Per fold, a query is scored only if the held-out
-  fold contains >= 1 positive; per-fold mAP is the mean over those queries.
-- We report mean +- std over folds, per bucket.
-"""
+"""Cross-validated evaluation of change-retrieval rankers"""
 
 from __future__ import annotations
 
@@ -31,12 +21,12 @@ def load_coords(ids: list[str]) -> np.ndarray:
 
 
 def spatial_groups(xy: np.ndarray, link_m: float = 5000.0) -> np.ndarray:
-    """Single-linkage clusters: any two tiles closer than link_m end up in the same group."""
+    """Single-linkage clusters: any two tiles closer than link_m end up in the same group"""
     return fcluster(linkage(xy, "single"), link_m, "distance")
 
 
 def spatial_folds(groups: np.ndarray, k: int = 5, seed: int = 0) -> list[tuple[np.ndarray, np.ndarray]]:
-    """GroupKFold over randomly relabelled groups (GroupKFold itself is deterministic)."""
+    """GroupKFold over randomly relabelled groups (GroupKFold itself is deterministic)"""
     rng = np.random.default_rng(seed)
     perm = rng.permutation(groups.max() + 1)
     g = perm[groups]
@@ -44,17 +34,13 @@ def spatial_folds(groups: np.ndarray, k: int = 5, seed: int = 0) -> list[tuple[n
 
 
 def query_buckets(Y: np.ndarray, queries: list[Transition]) -> dict[str, np.ndarray]:
-    """Boolean masks over queries, by total number of positive pairs."""
+    """Boolean masks over queries, by total number of positive pairs"""
     n = Y.sum(0)
     return {b: (n >= lo) & (n <= hi) for b, (lo, hi) in BUCKETS.items()}
 
 
 def expected_random_ap(n: int, n_pos: int, draws: int = 2000, seed: int = 0) -> float:
-    """Monte-Carlo expected AP of a uniformly random ranking of n items with n_pos positives.
-
-    With few positives this is well above the prevalence n_pos / n (e.g. 1 positive in 200:
-    E[AP] = H_200 / 200 = 0.029, prevalence 0.005), so prevalence is not the chance level.
-    """
+    """Monte-Carlo expected AP of a uniformly random ranking of n items with n_pos positives"""
     if n_pos == 0:
         return float("nan")
     rng = np.random.default_rng(seed)
@@ -63,7 +49,7 @@ def expected_random_ap(n: int, n_pos: int, draws: int = 2000, seed: int = 0) -> 
 
 
 def fold_metrics(S: np.ndarray, Y: np.ndarray, k: int = 10) -> dict[str, np.ndarray]:
-    """Per-query AP, P@k, R@k and expected random AP on one fold (NaN where the fold has no positive)."""
+    """Per-query AP, P@k, R@k and expected random AP on one fold (NaN where the fold has no positive)"""
     nq = Y.shape[1]
     ap, p, r, rnd = (np.full(nq, np.nan) for _ in range(4))
     for q in range(nq):
@@ -75,7 +61,7 @@ def fold_metrics(S: np.ndarray, Y: np.ndarray, k: int = 10) -> dict[str, np.ndar
 
 
 def paired_bootstrap(ap_a: np.ndarray, ap_b: np.ndarray, n_boot: int = 10_000, seed: int = 0) -> tuple[float, float, float, float]:
-    """Mean per-query AP difference a - b with a 95% bootstrap CI over queries, and the win rate."""
+    """Mean per-query AP difference a - b with a 95% bootstrap CI over queries, and the win rate"""
     d = ap_a - ap_b
     d = d[np.isfinite(d)]
     rng = np.random.default_rng(seed)
@@ -90,7 +76,7 @@ class CVResult:
     per_fold: list[dict[str, np.ndarray]] = field(default_factory=list)
 
     def summary(self, buckets: dict[str, np.ndarray]) -> dict[str, dict[str, tuple[float, float]]]:
-        """{bucket: {metric: (mean over folds, std over folds)}}; 'all' = union of buckets."""
+        """{bucket: {metric: (mean over folds, std over folds)}}; 'all' = union of buckets"""
         out = {}
         masks = {"all": np.any(np.stack(list(buckets.values())), 0), **buckets}
         for b, m in masks.items():

@@ -1,26 +1,4 @@
-"""Dataset access: transition labels, label masks and DINO embeddings.
-
-Raw layout (after `scripts/prepare_data.py` extracts the zips):
-
-    data/fsc180/FSC180_retrieval/
-        IMG15/IMG_<id>.tif     2015 image, 512x512x3 uint8
-        IMG/IMG_<id>.tif       recent image, 512x512x5 uint8 (RGB, NIR, elevation)
-        LBL15/LBL_<id>.tif     512x512x3 uint8: ch0 change mask (0/255),
-                               ch1 class in the RECENT image, ch2 class in the 2015 image
-        PROMPT15/<id>.jsonl    one {"cat1_id","cat2_id",...} line per transition
-    data/cafedino/
-        IMG15_CAFEDINO/IMG_<id>_CAFEDINO.pt   float32 [1, 1024, 32, 32]
-        IMG_CAFEDINO/IMG_<id>_CAFEDINO.pt     float32 [1, 1024, 32, 32]
-
-A PROMPT15 line (cat1, cat2) always matches changed pixels where ch1 == cat1 and
-ch2 == cat2 (572/572 checked). ch1/cat1 describe the RECENT image and ch2/cat2 the
-2015 image: on changed pixels labelled ch1=vegetation, ch2=building/impervious, the
-recent image is greener in 99% of pairs, and the reverse holds for the opposite case
-(70 and 74 pairs). Embeddings agree (cat1 classes are predicted from IMG embeddings).
-
-Everywhere in this code a transition is therefore stored in temporal order
-(before, after) = (2015 class, recent class) = (cat2, cat1).
-"""
+"""Dataset access"""
 
 from __future__ import annotations
 
@@ -36,7 +14,7 @@ FSC_DIR = DATA / "fsc180" / "FSC180_retrieval"
 EMB_DIR = DATA / "cafedino"
 PROCESSED = DATA / "processed"
 
-# FLAIR land-cover nomenclature: ids found in PROMPT15 plus 16/17, which appear only in LBL15.
+# FLAIR land-cover classes
 CLASSES: dict[int, str] = {
     1: "building",
     2: "pervious surface",
@@ -67,7 +45,7 @@ def transition_name(t: Transition) -> str:
 
 
 def parse_transitions(jsonl_text: str) -> list[Transition]:
-    """Parse a PROMPT15 .jsonl file into sorted (before, after) = (cat2_id, cat1_id) transitions."""
+    """Parse a PROMPT15 .jsonl file into sorted (before, after) = (cat2_id, cat1_id) transitions"""
     out = set()
     for line in jsonl_text.splitlines():
         if line.strip():
@@ -77,12 +55,7 @@ def parse_transitions(jsonl_text: str) -> list[Transition]:
 
 
 def transitions_from_mask(lbl: np.ndarray, min_pixels: int = 1) -> list[Transition]:
-    """Derive (before, after) = (ch2, ch1) transitions from an LBL15 mask (H, W, 3).
-
-    Keeps pairs covering at least `min_pixels` changed pixels.
-    Listed PROMPT15 transitions cover >= 524 px, so the original labels
-    likely used a minimum-area threshold around that value.
-    """
+    """Derive (before, after) = (ch2, ch1) transitions from an LBL15 mask (H, W, 3)"""
     changed = lbl[..., 0] > 0
     a = lbl[..., 2][changed].astype(np.int64)  # 2015 (before)
     b = lbl[..., 1][changed].astype(np.int64)  # recent (after)
@@ -91,7 +64,7 @@ def transitions_from_mask(lbl: np.ndarray, min_pixels: int = 1) -> list[Transiti
 
 
 def patch_change_fraction(lbl: np.ndarray, grid: int = 32) -> np.ndarray:
-    """Fraction of changed pixels in each cell of a grid x grid partition (aligned with the embedding grid)."""
+    """Fraction of changed pixels in each cell of a grid x grid partition (aligned with the embedding grid)"""
     changed = (lbl[..., 0] > 0).astype(np.float32)
     h, w = changed.shape
     return changed.reshape(grid, h // grid, grid, w // grid).mean(axis=(1, 3))
@@ -108,12 +81,12 @@ def load_label_mask(pair_id: str, fsc_dir: Path = FSC_DIR) -> np.ndarray:
 
 
 def load_images(pair_id: str, fsc_dir: Path = FSC_DIR) -> tuple[np.ndarray, np.ndarray]:
-    """Return (2015 image, recent image)."""
+    """Return (2015 image, recent image)"""
     return read_tif(fsc_dir / "IMG15" / f"IMG_{pair_id}.tif"), read_tif(fsc_dir / "IMG" / f"IMG_{pair_id}.tif")
 
 
 def load_embeddings(pair_id: str, emb_dir: Path = EMB_DIR):
-    """Return (2015, recent) DINO embeddings as float32 tensors of shape [1024, 32, 32]."""
+    """Return (2015, recent) DINO embeddings as float32 tensors of shape [1024, 32, 32]"""
     import torch
 
     def _load(folder: str):
@@ -125,7 +98,7 @@ def load_embeddings(pair_id: str, emb_dir: Path = EMB_DIR):
 
 @dataclass
 class PairIndex:
-    """All pairs with their transition sets, loaded from data/processed/pairs.json."""
+    """All pairs with their transition sets, loaded from data/processed/pairs.json"""
 
     ids: list[str]
     transitions: list[list[Transition]]
@@ -139,7 +112,7 @@ class PairIndex:
         return sorted({t for ts in self.transitions for t in ts})
 
     def relevance(self, queries: list[Transition], idx: np.ndarray | None = None) -> np.ndarray:
-        """Binary matrix [n_pairs, n_queries]: 1 if the pair contains the query transition."""
+        """Binary matrix [n_pairs, n_queries]: 1 if the pair contains the query transition"""
         rows = range(len(self.ids)) if idx is None else idx
         return np.array([[q in set(self.transitions[i]) for q in queries] for i in rows], dtype=bool).reshape(len(rows), len(queries))
 

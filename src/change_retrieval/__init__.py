@@ -1,1 +1,1 @@
-"""Change retrieval in bitemporal aerial imagery."""
+"""Change retrieval in bitemporal aerial imagery"""

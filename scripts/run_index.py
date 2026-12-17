@@ -1,14 +1,4 @@
-"""Spatial CV of the inverted transition index built on the patch before/after heads.
-
-Per outer fold: hyper-parameters (wd, k) of the patch method are selected on the inner split of
-the training fold exactly as in run_cv.py; the heads are fitted on the training fold; the
-held-out pairs are inserted into one index per variant (top_m, diag_competes); each query reads
-its list. All variants are reported as a curve: no operating point is chosen on test folds.
-
-Per variant: mAP (absent pairs tied last, as for the scan), mAP_listed (absent pairs = not
-retrieved), list recall (fraction of relevant pairs listed), index entries / bytes per pair,
-insertion time per pair (heads excluded, reported separately), query time. The scan is timed on
-the same cached log-probs (score every pair for the query, then sort).
+"""Spatial CV of the inverted transition index built on the patch before/after heads
 
 Usage: uv run python -u scripts/run_index.py [--only-folds 0] [--method patch_from_to] [--tag x]
 """
@@ -26,13 +16,13 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_cv import build, select_params, store  # noqa: E402
+from run_cv import build, select_params  # noqa: E402
 
 from change_retrieval.data import PROCESSED, ROOT, PairIndex, transition_name  # noqa: E402
 from change_retrieval.evaluation import CVResult, fold_metrics, load_coords, query_buckets, spatial_folds, spatial_groups  # noqa: E402
 from change_retrieval.index import MISSING, TransitionIndex  # noqa: E402
 from change_retrieval.metrics import average_precision_listed  # noqa: E402
-from change_retrieval.patches import COL, DEVICE, N_CLASSES  # noqa: E402
+from change_retrieval.patches import COL, N_CLASSES  # noqa: E402
 
 VARIANTS = [(None, False)] + [(m, d) for d in (False, True) for m in (1, 2, 3, 5, 10)]
 
@@ -53,7 +43,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--only-folds", type=int, nargs="*", default=None)
-    ap.add_argument("--method", default="patch_from_to", choices=["patch_from_to", "patch_from_to_context", "patch_soft", "patch_balanced", "patch_shared", "patch_ctx5_before", "patch_lambda"])
+    ap.add_argument("--method", default="patch_from_to", choices=["patch_from_to", "patch_from_to_context", "patch_soft", "patch_balanced", "patch_shared", "patch_ctx5_before", "patch_lambda", "patch_gate", "patch_smooth", "patch_gate_smooth", "patch_move"])
     ap.add_argument("--link-m", type=float, default=5000.0)
     ap.add_argument("--min-total", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)
@@ -71,8 +61,6 @@ def main():
     groups = spatial_groups(load_coords(index.ids), args.link_m)
     folds = spatial_folds(groups, args.folds, args.seed)
     run_folds = list(args.only_folds) if args.only_folds is not None else list(range(args.folds))
-    context = args.method == "patch_from_to_context"
-    st = store()
 
     names = ["scan"] + [vname(*v) for v in VARIANTS]
     res = {n: CVResult(n) for n in names}
@@ -88,7 +76,7 @@ def main():
         chosen.append(p)
         print(f"fold {f}: params {p}, select+fit {(time.time() - t0) / 60:.1f} min", flush=True)
 
-        # the one pass of the heads per pair (shared by every variant)
+        # classifiers applied once per pair
         t0 = time.perf_counter()
         logp = []
         with torch.no_grad():
@@ -97,6 +85,8 @@ def main():
                 logp.append((lb.cpu(), la.cpu()))
         heads_ms.append((time.perf_counter() - t0) * 1000 / len(te))
         LB, LA = torch.stack([x[0] for x in logp]), torch.stack([x[1] for x in logp])  # [N, P, C]
+        mb = getattr(model, "move_beta", 0.0)
+        MV = torch.stack([mb * model.move(int(i)).cpu() for i in te]) if mb else None
         Yte, rows = Y[te], np.asarray(te)
 
         # scan: score every pair for the query, then sort
@@ -107,12 +97,15 @@ def main():
         k = p["k"]
 
         def scan_query(a=qcols[0][0], b=qcols[0][1]):
-            s = (LB[:, :, a] + LA[:, :, b]).topk(k, dim=1).values.mean(1)
+            s = LB[:, :, a] + LA[:, :, b]
+            if MV is not None:
+                s = s + MV
+            s = s.topk(k, dim=1).values.mean(1)
             return torch.argsort(s, descending=True)[:10]
 
         stats["scan"]["query_ms"].append(np.mean([timed(lambda a=a, b=b: scan_query(a, b), 5) for a, b in qcols[:20]]))
         stats["scan"]["entries_per_pair"].append(0)
-        stats["scan"]["bytes_per_pair"].append(LB[0].numel() * 2 * 4)  # float32 log-probs of both heads
+        stats["scan"]["bytes_per_pair"].append(LB[0].numel() * 2 * 4 + (LB.shape[1] * 4 if MV is not None else 0))
         stats["scan"]["insert_ms_per_pair"].append(0.0)
         stats["scan"]["empty_lists_of_342"].append(0)
 
@@ -121,7 +114,7 @@ def main():
             idx = TransitionIndex(N_CLASSES, k=k, top_m=m, diag_competes=d)
             t0 = time.perf_counter()
             for i, (lb, la) in zip(rows, logp):
-                idx.add(int(i), lb, la)
+                idx.add(int(i), lb, la, post=lambda s, i=int(i): model.post(s, i))
             idx.finalize()
             insert_ms = (time.perf_counter() - t0) * 1000 / len(te)
             S = idx.score_matrix(rows, qcols)
@@ -145,7 +138,7 @@ def main():
 
     masks = {"all": np.any(np.stack(list(buckets.values())), 0), **buckets}
 
-    def bucket_mean(per_fold):  # mean over folds of per-fold nanmean over the bucket's queries
+    def bucket_mean(per_fold):
         return {b: float(np.nanmean([np.nanmean(v[mk]) for v in per_fold])) for b, mk in masks.items()}
 
     summary = {n: {"AP_ties_last": {b: v["AP"][0] for b, v in res[n].summary(buckets).items()},
@@ -162,6 +155,9 @@ def main():
         "args": vars(args), "folds_run": run_folds, "chosen_params": chosen, "heads_ms_per_pair": heads_ms,
         "queries": [[*q, transition_name(q)] for q in queries], "summary": summary,
         "exact_vs_scan_max_abs_diff": exact_diff,
+        "per_query": {n: {"AP_listed": [v.tolist() for v in listed_ap[n]], "recall": [v.tolist() for v in recall[n]]}
+                      for n in ("scan", "exact", "top10")},
+        "test_idx": [np.asarray(folds[f][1]).tolist() for f in run_folds],
     }, indent=1, default=float))
     print(f"saved {out.relative_to(ROOT)}")
 

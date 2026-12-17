@@ -1,7 +1,4 @@
-"""Spatial k-fold cross-validation of the rankers.
-
-Weight decay is selected per method and per outer fold on an inner spatial split of the
-training fold (never on the held-out fold).
+"""Spatial k-fold cross-validation of the rankers
 
 Usage: uv run python scripts/run_cv.py [--folds 5] [--link-m 5000] [--min-total 3]
 """
@@ -9,6 +6,7 @@ Usage: uv run python scripts/run_cv.py [--folds 5] [--link-m 5000] [--min-total 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 from datetime import datetime
 
@@ -22,7 +20,7 @@ from change_retrieval.patches import PatchFromTo, PatchMIL, PatchOracle, PatchSt
 WD_GRID = [1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4]
 PATCH_WD_GRID = [0.1, 1.0, 10.0, 100.0, 1000.0]
 PATCH_K_GRID = [4, 8, 16, 32]
-MIL_WD_GRID = [0.01, 0.1, 1.0]  # top-k is part of MIL training (k = 16), so only weight decay is tuned
+MIL_WD_GRID = [0.01, 0.1, 1.0]
 _STORE = None
 
 
@@ -34,7 +32,7 @@ def store():
 
 
 def build(name, queries, p):
-    """p: selected hyper-parameters, {"wd": ...} (+ "k" for patch methods), or None."""
+    """p: selected hyper-parameters, {"wd": ...} (+ "k" for patch methods), or None"""
     wd = None if p is None else p["wd"]
     k = None if p is None else p.get("k")
     return {
@@ -44,15 +42,15 @@ def build(name, queries, p):
         "per_transition_probe_mean": lambda: PerTransitionProbe(queries, wd, "mean"),
         "factorized_from_to": lambda: FactorizedFromTo(queries, wd, "split"),
         "factorized_from_to_joint": lambda: FactorizedFromTo(queries, wd, "joint"),
-        # ablations: presence only (global means, no change localisation), one-sided heads
+        # ablations
         "factorized_mean_presence": lambda: FactorizedFromTo(queries, wd, "mean"),
         "from_only": lambda: FactorizedFromTo(queries, wd, "split", mode="from_only"),
         "to_only": lambda: FactorizedFromTo(queries, wd, "split", mode="to_only"),
-        # ceiling of the factorized scoring rule (ground-truth heads; uses test labels)
+        # oracle (uses test labels)
         "oracle_from_to_ceiling": lambda: OracleFromTo(queries),
-        # stronger per-transition baseline: own classifier per transition, backing off to from/to
+        # per-transition baseline with back-off
         "backoff_probe": lambda: BackoffProbe(queries, wd),
-        # patch level: before/after/change heads on single patch embeddings, top-k pooled
+        # patch-level models
         "patch_from_to": lambda: PatchFromTo(queries, wd, top_k=k, store=store()),
         "patch_from_to_context": lambda: PatchFromTo(queries, wd, top_k=k, context=True, store=store()),
         # before-head (2015) variants
@@ -60,15 +58,20 @@ def build(name, queries, p):
         "patch_balanced": lambda: PatchFromTo(queries, wd, top_k=k, balance=0.5, store=store()),
         "patch_shared": lambda: PatchFromTo(queries, wd, top_k=k, shared=True, store=store()),
         "patch_ctx5_before": lambda: PatchFromTo(queries, wd, top_k=k, ctx_before=5, store=store()),
+        "patch_gate": lambda: PatchFromTo(queries, wd, top_k=k, gate_beta=(p or {}).get("gate_beta", 0.0), store=store()),
+        "patch_smooth": lambda: PatchFromTo(queries, wd, top_k=k, smooth_w=(p or {}).get("smooth_w", 0.0), store=store()),
+        "patch_gate_smooth": lambda: PatchFromTo(queries, wd, top_k=k, gate_beta=(p or {}).get("gate_beta", 0.0),
+                                                 smooth_w=(p or {}).get("smooth_w", 0.0), store=store()),
+        "patch_move": lambda: PatchFromTo(queries, wd, top_k=k, move_beta=(p or {}).get("move_beta", 0.0), store=store()),
         "patch_lambda": lambda: PatchFromTo(queries, wd, top_k=k, lam=1.0 if p is None else p.get("lam", 1.0), store=store()),
-        # patch ablations: with the change head; untied pooling (no same-patch condition)
+        # patch ablations
         "patch_with_change_head": lambda: PatchFromTo(queries, wd, top_k=k, use_change=True, store=store()),
         "patch_untied": lambda: PatchFromTo(queries, wd, top_k=k, tied=False, store=store()),
-        # same patch scoring, trained with pair labels only (multiple-instance learning)
+        # multiple-instance learning
         "patch_mil": lambda: PatchMIL(queries, wd, store=store()),
-        # analysis: pair-level factorized with all label-level cross-talk negatives removed (test labels)
+        # analysis (uses test labels)
         "factorized_no_crosstalk": lambda: FactorizedNoCrossTalk(queries, wd, "split"),
-        # ceiling of patch-level scoring (true patch labels; uses test labels)
+        # patch oracle (uses test labels)
         "patch_oracle_ceiling": lambda: PatchOracle(queries, store=store()),
     }[name]()
 
@@ -76,17 +79,19 @@ def build(name, queries, p):
 TUNED = {"per_transition_probe", "per_transition_probe_mean", "factorized_from_to", "factorized_from_to_joint",
          "factorized_mean_presence", "from_only", "to_only", "backoff_probe", "factorized_no_crosstalk"}
 PATCH_TUNED = {"patch_from_to", "patch_from_to_context", "patch_with_change_head", "patch_untied",
-               "patch_soft", "patch_balanced", "patch_shared", "patch_ctx5_before", "patch_lambda"}
-LAMBDA_GRID = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]  # before-term weight, scanned without refit (patch_lambda)
+               "patch_soft", "patch_balanced", "patch_shared", "patch_ctx5_before", "patch_lambda",
+               "patch_gate", "patch_smooth", "patch_gate_smooth", "patch_move"}
+LAMBDA_GRID = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
+GATE_GRID = [0.0, 0.5, 1.0, 2.0, 4.0]
+SMOOTH_GRID = [0.0, 0.5, 1.0]
+MOVE_GRID = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0]
+POST_GRIDS = {"patch_move": {"move_beta": MOVE_GRID}, "patch_gate": {"gate_beta": GATE_GRID}, "patch_smooth": {"smooth_w": SMOOTH_GRID},
+              "patch_gate_smooth": {"gate_beta": GATE_GRID, "smooth_w": SMOOTH_GRID}}
 BASELINES = ["per_transition_probe", "factorized_from_to"]
 
 
 def select_params(name, queries, feats, index, tr, groups, seed):
-    """Pick hyper-parameters on an inner spatial split (1 of 4 inner folds) of the training indices.
-
-    Pair methods: weight decay. Patch methods: weight decay and the top-k pooling size (k only
-    changes the pooling, so it is scanned without refitting).
-    """
+    """Pick hyper-parameters on an inner spatial split (1 of 4 inner folds) of the training indices"""
     inner_tr, inner_va = spatial_folds(groups[tr], k=4, seed=seed + 100)[0]
     inner_tr, inner_va = tr[inner_tr], tr[inner_va]
     Y = index.relevance(queries, inner_va)
@@ -95,17 +100,23 @@ def select_params(name, queries, feats, index, tr, groups, seed):
     k_grid = PATCH_K_GRID if name in PATCH_TUNED else [None]
     for wd in grid:
         m = build(name, queries, {"wd": wd, "k": PATCH_K_GRID[0]}).fit(feats, inner_tr, index)
+        grid_post = POST_GRIDS.get(name, {})
+        post_cfgs = [dict(zip(grid_post, v)) for v in itertools.product(*grid_post.values())] or [{}]
         for lam in (LAMBDA_GRID if name == "patch_lambda" else [None]):
             if lam is not None:
                 m.lam = lam
-            for k in k_grid:
-                if k is not None:
-                    m.k = k
-                ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
-                if best is None or ap > best[1]:
-                    best = ({"wd": wd, "k": k} if k is not None else {"wd": wd}, ap)
-                    if lam is not None:
-                        best[0]["lam"] = lam
+            for pc in post_cfgs:
+                for attr, val in pc.items():
+                    setattr(m, attr, val)
+                for k in k_grid:
+                    if k is not None:
+                        m.k = k
+                    ap = np.nanmean(fold_metrics(m.score(feats, inner_va), Y)["AP"])
+                    if best is None or ap > best[1]:
+                        best = ({"wd": wd, "k": k} if k is not None else {"wd": wd}, ap)
+                        if lam is not None:
+                            best[0]["lam"] = lam
+                        best[0].update(pc)
     select_params.last_inner_map = best[1]
     return best[0]
 
@@ -157,7 +168,7 @@ def main():
     any_res = next(iter(summaries.values()))
     print(f"{'(chance: E[AP] of random)':<28}" + "".join(f"{any_res[c]['chance_AP'][0]:>16.3f}" for c in cols))
 
-    # paired per-query comparisons against each baseline (bootstrap over queries)
+    # paired bootstrap against each baseline
     per_query = {n: np.nanmean(np.stack([f["AP"] for f in r.per_fold]), 0) for n, r in results.items()}
     bootstrap = {}
     for base in [b for b in BASELINES if b in per_query]:

@@ -8,7 +8,7 @@ def test_patch_labels_order_and_majority():
     lbl = np.zeros((64, 64, 3), np.uint8)
     lbl[..., 1] = 10  # recent: herbaceous
     lbl[..., 2] = 7  # 2015: deciduous
-    lbl[:32, 32:, 1] = 1  # top-right quadrant is building now...
+    lbl[:32, 32:, 1] = 1  # top-right quadrant is building now
     lbl[:32, 32:, 0] = 255  # ...and changed
     lbl[:32, 32:40, 1] = 5  # minority water strip inside that quadrant
     before, after, change = patch_labels(lbl, grid=2)
@@ -19,7 +19,7 @@ def test_patch_labels_order_and_majority():
 
 
 def test_patch_order_matches_embedding_reshape():
-    # embedding [C, H, W] -> [H*W, C] must index patch (y, x) at y * W + x, like patch_labels
+    # patch (y, x) is row y * W + x
     emb = torch.arange(2 * 2 * 3).reshape(2, 2, 3)  # C=2, H=2, W=3
     flat = emb.reshape(2, -1).T
     assert torch.equal(flat[1 * 3 + 2], emb[:, 1, 2])

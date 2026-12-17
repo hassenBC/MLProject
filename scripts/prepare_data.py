@@ -1,9 +1,4 @@
-"""Extract the raw zips, build the pair index and a fixed train/val/test split.
-
-Writes:
-    data/processed/pairs.json   [{"id": "000027", "transitions": [[10, 3], ...]}, ...]
-    data/processed/splits.json  {"train": [row indices], "val": [...], "test": [...]}
-    data/processed/coords.csv   id,x,y tile corner in Lambert-93 metres (for spatial CV)
+"""Extract the raw zips, build the pair index and a fixed train/val/test split
 
 Usage: uv run python scripts/prepare_data.py [--seed 0] [--val 0.2 --test 0.2]
 """
@@ -52,7 +47,7 @@ def main():
     PROCESSED.mkdir(parents=True, exist_ok=True)
     (PROCESSED / "pairs.json").write_text(json.dumps(pairs))
 
-    # tile top-left coordinates (Lambert-93, metres) from the GeoTIFF tie points, for spatial CV
+    # tile coordinates (Lambert-93) for spatial CV
     import tifffile
 
     rows = ["id,x,y"]
@@ -62,7 +57,7 @@ def main():
         rows.append(f"{i},{tp[3]:.1f},{tp[4]:.1f}")
     (PROCESSED / "coords.csv").write_text("\n".join(rows) + "\n")
 
-    # legacy single random split (scripts/evaluate.py); the main protocol is spatial CV (run_cv.py)
+    # single random split, used by exploration/evaluate.py
     perm = np.random.default_rng(args.seed).permutation(len(ids))
     n_test, n_val = int(len(ids) * args.test), int(len(ids) * args.val)
     splits = {
