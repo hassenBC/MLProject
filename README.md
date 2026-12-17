@@ -48,6 +48,17 @@ report/                 report source, figures and the scripts that draw them
 tests/                  unit tests
 ```
 
+## Installation
+
+Python 3.11 or later and [uv](https://docs.astral.sh/uv/). From the repository root:
+
+```bash
+uv sync
+```
+
+This installs the exact versions in `uv.lock`: PyTorch 2.14, scikit-learn 1.9, NumPy 2.5, SciPy and
+Matplotlib. A GPU is used if available; all reported results were obtained on a CPU.
+
 ## Reproduce
 
 The images, masks and DINO embeddings, provided by the ECEO lab, are on Zenodo ([doi:10.5281/zenodo.25311693](https://doi.org/10.5281/zenodo.25311693)).

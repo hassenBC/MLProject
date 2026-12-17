@@ -241,13 +241,14 @@ are selected by mAP on one of four spatial inner folds of the training pairs, th
 other three.
 
 \textbf{Queries and metrics:} A pair is relevant to a query if its labels contain the transition. We
-report the mean average precision~\cite{sklearn}, mAP, over the 117 queries and, for the index, the recall:
+report the mean average precision, mAP, over the 117 queries and, for the index, the recall:
 the share of relevant pairs present in the list. Two methods are compared by the mean
 difference of their AP over the queries, with a 95\% bootstrap confidence interval over 10{,}000
 resamplings of the queries; the difference is significant when this interval excludes zero. As AP is
 averaged per query rather than per fold, this difference can deviate slightly from the difference of mAPs.
 
-\textbf{Timing:} Times are measured on one CPU, an Intel Core Ultra 7 255H with 32\,GB of RAM, as the
+\textbf{Implementation:} The models are implemented in PyTorch~\cite{pytorch} and the metrics with
+scikit-learn~\cite{sklearn}. Times are measured on one CPU, an Intel Core Ultra 7 255H with 32\,GB of RAM, as the
 median of repeated runs. Query time is the time to return the top 10 pairs.
 
 % ---------------------------------------------------------------------------------------------
@@ -437,6 +438,7 @@ retrieved pair before any action.
 \bibitem{zobel} J.~Zobel and A.~Moffat, ``Inverted files for text search engines,'' \emph{ACM Computing Surveys}, vol.~38, no.~2, 2006.
 \bibitem{roberts} D.~R.~Roberts \emph{et al.}, ``Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic structure,'' \emph{Ecography}, vol.~40, pp.~913--929, 2017.
 \bibitem{lbfgs} D.~C.~Liu and J.~Nocedal, ``On the limited memory BFGS method for large scale optimization,'' \emph{Mathematical Programming}, vol.~45, pp.~503--528, 1989.
+\bibitem{pytorch} A.~Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,'' in \emph{NeurIPS}, 2019.
 \bibitem{sklearn} F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{JMLR}, vol.~12, pp.~2825--2830, 2011.
 \bibitem{dgfip} Direction générale des Finances publiques, ``Foncier innovant'': détection des piscines non déclarées à partir d'images aériennes, 2022.
 \end{thebibliography}
