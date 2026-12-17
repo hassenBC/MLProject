@@ -384,21 +384,28 @@ Pairs & Classifiers & Insertion & Total\\
 about 10 minutes per fold. Building the index for the first time then requires applying the classifiers to every pair
 and inserting it into its lists, 2.4\,ms each per pair. The time therefore grows linearly with the database,
 Table~\ref{tab:cost}: 4 minutes for 50{,}000 pairs and about 80 minutes for a million. This cost is paid
-once; a pair added later costs 4.8\,ms and requires no rebuild. Since pairs are processed independently,
-larger archives could be indexed in parallel, which we leave for future work.
+once; a pair added later costs 4.8\,ms and requires no rebuild.
 
 % ---------------------------------------------------------------------------------------------
 \section{Discussion and limitations}
 
 The index precomputes the scores of the model without altering them: with $m=10$, it loses only 0.002 mAP.
 Retrieval quality is therefore determined by the patch classifiers, whose remaining errors are mostly
-confusions between similar classes (Fig.~\ref{fig:errors}). Improving them, for instance with embeddings
-that better separate these classes, is the main lever for better retrieval.
+confusions between similar classes (Fig.~\ref{fig:errors}). Improving them is therefore the main lever for
+better retrieval.
 
 Two limitations qualify these results. First, the vocabulary is closed: any transition between the 19
 classes can be queried, even one never observed, but a new class requires retraining the classifiers and
 rebuilding the index. Second, databases larger than 1{,}000 pairs were obtained by resampling the real pairs:
 they validate the costs, but not the retrieval quality on a larger archive.
+
+\section{Future work}
+
+As most remaining errors are confusions between similar classes, embeddings that separate these
+classes more clearly are the most direct way to improve retrieval. Building the index
+could also be distributed over several machines, since each pair is indexed independently.
+Finally, the retrieval quality should be measured on a larger real archive, where each query competes
+with many more irrelevant pairs.
 
 \section{Conclusion}
 
